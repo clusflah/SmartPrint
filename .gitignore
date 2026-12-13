@@ -1,0 +1,26 @@
+# Gradle & Build outputs
+.gradle/
+.kotlin/
+build/
+app/build/
+app/.cxx/
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# Local config & signing secrets (NEVER commit)
+local.properties
+keystore.properties
+keystore/
+*.jks
+*.keystore
+
+# IDE & OS
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+captures/
+.externalNativeBuild/
+.cxx/

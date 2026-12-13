@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- USB Printer Class (0x07) -->
+    <usb-device class="7" />
+    <!-- USB Video Class (0x0E) for Document Cameras / 高拍仪 -->
+    <usb-device class="14" />
+    <!-- USB Miscellaneous IAD Composite Class (0xEF, common on UVC Document Cameras) -->
+    <usb-device class="239" subclass="2" protocol="1" />
+</resources>

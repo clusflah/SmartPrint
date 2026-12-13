@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="0.58"
+        android:scaleY="0.58"
+        android:translateX="22.68"
+        android:translateY="22.68">
+        <!-- Printer top paper -->
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M34,18h40v18H34z" />
+        <!-- Printer body -->
+        <path
+            android:fillColor="#E0F2FE"
+            android:pathData="M24,36h60c5.52,0 10,4.48 10,10v22c0,3.31 -2.69,6 -6,6H78v-14H30v14H20c-3.31,0 -6,-2.69 -6,-6V46c0,-5.52 4.48,-10 10,-10z" />
+        <!-- Status indicator dot -->
+        <path
+            android:fillColor="#10B981"
+            android:pathData="M78,46m-3.5,0a3.5,3.5 0,1 1,7 0a3.5,3.5 0,1 1,-7 0" />
+        <!-- Printed A4 sheet -->
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M34,62h40v28H34z" />
+        <!-- Text lines on sheet -->
+        <path
+            android:fillColor="#2563EB"
+            android:pathData="M41,70h26v3H41zM41,77h26v3H41zM41,84h18v3H41z" />
+    </group>
+</vector>
