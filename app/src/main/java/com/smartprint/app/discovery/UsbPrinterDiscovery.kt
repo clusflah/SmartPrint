@@ -43,7 +43,11 @@ class UsbPrinterDiscovery(
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
-                ACTION_USB_PERMISSION,
+                ACTION_USB_PERMISSION -> {
+                    val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+                    android.util.Log.i("UsbPrinterDiscovery", "ACTION_USB_PERMISSION granted=$granted")
+                    refresh()
+                }
                 UsbManager.ACTION_USB_DEVICE_ATTACHED,
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> {
                     refresh()
@@ -60,7 +64,7 @@ class UsbPrinterDiscovery(
                 addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                appContext.registerReceiver(usbReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+                appContext.registerReceiver(usbReceiver, filter, Context.RECEIVER_EXPORTED)
             } else {
                 @Suppress("UnspecifiedRegisterReceiverFlag")
                 appContext.registerReceiver(usbReceiver, filter)

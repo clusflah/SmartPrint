@@ -3,6 +3,7 @@ package com.smartprint.app.ui
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.hardware.usb.UsbDevice
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -21,10 +22,14 @@ import com.smartprint.app.model.ScanSettings
 import com.smartprint.app.model.ScannedPage
 import com.smartprint.app.ocr.OcrPageResult
 import com.smartprint.app.scanner.DiscoveredDocCamera
+import com.smartprint.app.scanner.UvcAuthRequestResult
 import com.smartprint.app.scanner.UvcDescriptorParser
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -64,6 +69,7 @@ data class PrintUiState(
     val ocrResults: List<OcrPageResult> = emptyList(),
     val ocrEditableText: String = "",
     val showOcrResultScreen: Boolean = false,
+    val showCameraPermissionSettingsGuide: Boolean = false,
     val toastMessage: String? = null
 )
 
@@ -84,9 +90,29 @@ class SmartPrintViewModel(application: Application) : AndroidViewModel(applicati
 
     private var fpsCounter = 0
     private var lastFpsWindowMs = System.currentTimeMillis()
+    private var pendingAuthDocCameraId: Int? = null
+
+    private val _requestCameraPermissionTrigger = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    val requestCameraPermissionTrigger: SharedFlow<Unit> = _requestCameraPermissionTrigger.asSharedFlow()
 
     init {
         pipeline.startDiscovery()
+        viewModelScope.launch {
+            pipeline.usbCameraDiscovery.permissionEvents.collect { event ->
+                if (event.granted) {
+                    _uiState.update { it.copy(showCameraPermissionSettingsGuide = false) }
+                    postMessage(
+                        if (_uiState.value.isEnglish) {
+                            "USB Document Camera authorized. Tap Start to preview."
+                        } else {
+                            "USB 高拍仪已授权，可点击「启动」开始预览"
+                        }
+                    )
+                } else if (!event.errorMessage.isNullOrBlank()) {
+                    postMessage(event.errorMessage)
+                }
+            }
+        }
     }
 
     fun toggleLanguage() {
@@ -123,8 +149,85 @@ class SmartPrintViewModel(application: Application) : AndroidViewModel(applicati
         pipeline.requestUsbPermission(printer)
     }
 
-    fun requestDocCameraPermission(camera: DiscoveredDocCamera) {
-        pipeline.usbCameraDiscovery.requestPermission(camera.deviceId)
+    fun requestDocCameraPermission(camera: DiscoveredDocCamera): UvcAuthRequestResult {
+        val result = pipeline.usbCameraDiscovery.requestPermission(camera.deviceId)
+        when (result) {
+            UvcAuthRequestResult.MISSING_CAMERA_PERMISSION -> {
+                pendingAuthDocCameraId = camera.deviceId
+                _requestCameraPermissionTrigger.tryEmit(Unit)
+            }
+            UvcAuthRequestResult.ALREADY_GRANTED -> {
+                postMessage(if (_uiState.value.isEnglish) "USB camera already authorized" else "USB 高拍仪已获得授权")
+            }
+            UvcAuthRequestResult.DEVICE_NOT_FOUND -> {
+                postMessage(if (_uiState.value.isEnglish) "USB doc camera disconnected" else "未找到 USB 高拍仪，请检查 OTG 连接")
+            }
+            UvcAuthRequestResult.DIALOG_REQUESTED,
+            UvcAuthRequestResult.FAILED -> Unit
+        }
+        return result
+    }
+
+    fun onUsbDeviceAttached(device: UsbDevice?) {
+        pipeline.refreshAll()
+        if (device != null && pipeline.usbCameraDiscovery.isUvcCamera(device)) {
+            if (!pipeline.usbCameraDiscovery.hasCameraPermission()) {
+                pendingAuthDocCameraId = device.deviceId
+                postMessage(
+                    if (_uiState.value.isEnglish) {
+                        "USB doc camera detected. Grant Camera & USB permission to start."
+                    } else {
+                        "检测到 USB 高拍仪，请授予相机与 USB 权限后开始预览"
+                    }
+                )
+            }
+        }
+    }
+
+    fun onAppResumed() {
+        pipeline.usbCameraDiscovery.refresh()
+        val targetId = pendingAuthDocCameraId
+        if (targetId != null && pipeline.usbCameraDiscovery.hasCameraPermission()) {
+            pendingAuthDocCameraId = null
+            _uiState.update { it.copy(showCameraPermissionSettingsGuide = false) }
+            pipeline.usbCameraDiscovery.requestPermission(targetId)
+        }
+    }
+
+    fun onCameraPermissionResult(granted: Boolean, permanentlyDenied: Boolean) {
+        val targetId = pendingAuthDocCameraId
+        if (granted) {
+            _uiState.update { it.copy(showCameraPermissionSettingsGuide = false) }
+            if (targetId != null) {
+                pendingAuthDocCameraId = null
+                val res = pipeline.usbCameraDiscovery.requestPermission(targetId)
+                if (res == UvcAuthRequestResult.DEVICE_NOT_FOUND) {
+                    postMessage(if (_uiState.value.isEnglish) "USB doc camera disconnected" else "高拍仪已断开，请重新插拔 OTG")
+                }
+            } else {
+                pipeline.usbCameraDiscovery.refresh()
+            }
+        } else {
+            if (permanentlyDenied) {
+                _uiState.update { it.copy(showCameraPermissionSettingsGuide = true) }
+            } else {
+                pendingAuthDocCameraId = null
+            }
+            postMessage(
+                if (_uiState.value.isEnglish) {
+                    "Camera permission is required by Android to authorize USB UVC cameras."
+                } else {
+                    "Android 系统要求先授予相机权限，才能弹出 USB 高拍仪授权窗"
+                }
+            )
+        }
+    }
+
+    fun dismissCameraPermissionSettingsGuide(clearPending: Boolean = true) {
+        if (clearPending) {
+            pendingAuthDocCameraId = null
+        }
+        _uiState.update { it.copy(showCameraPermissionSettingsGuide = false) }
     }
 
     fun probeManualIp(ip: String, onDone: (Boolean, String) -> Unit) {
@@ -373,8 +476,10 @@ class SmartPrintViewModel(application: Application) : AndroidViewModel(applicati
             return
         }
         if (!cam.hasPermission) {
-            requestDocCameraPermission(cam)
-            postMessage(if (_uiState.value.isEnglish) "Please allow USB camera permission" else "请在系统弹窗中允许访问 USB 高拍仪")
+            val res = requestDocCameraPermission(cam)
+            if (res == UvcAuthRequestResult.DIALOG_REQUESTED) {
+                postMessage(if (_uiState.value.isEnglish) "Please allow USB camera permission" else "请在系统弹窗中允许访问 USB 高拍仪")
+            }
             return
         }
         val usbDevice = pipeline.usbCameraDiscovery.findDevice(cam.deviceId)

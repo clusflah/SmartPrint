@@ -143,7 +143,8 @@ fun SmartPrintRootScreen(
     onPickImageForOcr: () -> Unit,
     onLaunchCameraScan: () -> Unit,
     onShareFile: (android.net.Uri, String) -> Unit,
-    onOpenSystemPrintSettings: () -> Unit
+    onOpenSystemPrintSettings: () -> Unit,
+    onOpenAppSettings: () -> Unit = {}
 ) {
     val printers by viewModel.allPrinters.collectAsState()
     val selectedPrinter by viewModel.selectedPrinter.collectAsState()
@@ -221,6 +222,16 @@ fun SmartPrintRootScreen(
         }
         inspectPrinter?.let { target ->
             DriverDiagnosticDialog(printer = target, onDismiss = { inspectPrinter = null })
+        }
+        if (uiState.showCameraPermissionSettingsGuide) {
+            CameraPermissionSettingsGuideDialog(
+                isEnglish = uiState.isEnglish,
+                onDismiss = { viewModel.dismissCameraPermissionSettingsGuide() },
+                onOpenAppSettings = {
+                    viewModel.dismissCameraPermissionSettingsGuide(clearPending = false)
+                    onOpenAppSettings()
+                }
+            )
         }
         return
     }
@@ -524,6 +535,50 @@ fun SmartPrintRootScreen(
     inspectPrinter?.let { target ->
         DriverDiagnosticDialog(printer = target, onDismiss = { inspectPrinter = null })
     }
+
+    if (uiState.showCameraPermissionSettingsGuide) {
+        CameraPermissionSettingsGuideDialog(
+            isEnglish = en,
+            onDismiss = { viewModel.dismissCameraPermissionSettingsGuide() },
+            onOpenAppSettings = {
+                viewModel.dismissCameraPermissionSettingsGuide()
+                onOpenAppSettings()
+            }
+        )
+    }
+}
+
+@Composable
+private fun CameraPermissionSettingsGuideDialog(
+    isEnglish: Boolean,
+    onDismiss: () -> Unit,
+    onOpenAppSettings: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(if (isEnglish) "Camera Permission Required" else "需要开启相机权限")
+        },
+        text = {
+            Text(
+                if (isEnglish) {
+                    "Android requires Camera permission before authorizing USB UVC document cameras. Please enable Camera permission in App Settings."
+                } else {
+                    "Android 9 及以上系统规定，访问 USB 高拍仪（UVC 视频设备）必须先授予「相机」权限。您之前拒绝了该权限，请前往应用设置页手动开启。"
+                }
+            )
+        },
+        confirmButton = {
+            Button(onClick = onOpenAppSettings) {
+                Text(if (isEnglish) "Open Settings" else "去设置开启")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(if (isEnglish) "Cancel" else "取消")
+            }
+        }
+    )
 }
 
 @Composable

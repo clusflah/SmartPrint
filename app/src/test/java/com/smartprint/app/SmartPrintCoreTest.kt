@@ -20,6 +20,7 @@ import com.smartprint.app.protocol.ipp.IppClient
 import com.smartprint.app.protocol.ipp.IppCodec
 import com.smartprint.app.scanner.DocumentRectifier
 import com.smartprint.app.scanner.EsclScannerClient
+import com.smartprint.app.scanner.UvcCameraEngine
 import com.smartprint.app.scanner.UvcDescriptorParser
 import com.smartprint.app.model.DocumentQuad
 import com.smartprint.app.model.NormalizedPoint
@@ -372,6 +373,26 @@ class SmartPrintCoreTest {
         assertNotNull(alt)
         assertEquals(6, alt!!.altSetting)
         assertEquals(3072, alt.maxPacketSize)
+    }
+
+    @Test
+    fun `UvcCameraEngine injects MJPEG DHT before SOS only when missing`() {
+        // Minimal MJPEG frame without DHT: SOI (FF D8) + SOF0 marker placeholder + SOS (FF DA) + payload + EOI (FF D9)
+        val noDht = byteArrayOf(
+            0xFF.toByte(), 0xD8.toByte(),
+            0xFF.toByte(), 0xE0.toByte(), 0x00, 0x02,
+            0xFF.toByte(), 0xDA.toByte(), 0x00, 0x02, 0x11, 0x22,
+            0xFF.toByte(), 0xD9.toByte()
+        )
+        val patched = UvcCameraEngine.injectMjpegDhtIfNeeded(noDht)
+        assertTrue(patched.size > noDht.size)
+        // DHT marker (FF C4) must be inserted right at original SOS offset (index 6)
+        assertEquals(0xFF.toByte(), patched[6])
+        assertEquals(0xC4.toByte(), patched[7])
+
+        // Re-running on already-patched frame should be a no-op
+        val secondPass = UvcCameraEngine.injectMjpegDhtIfNeeded(patched)
+        assertEquals(patched.size, secondPass.size)
     }
 
     @Test

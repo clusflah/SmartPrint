@@ -10,10 +10,14 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -59,19 +63,35 @@ object UvcNativeBridge {
 class UvcCameraEngine(private val usbManager: UsbManager) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val streamMutex = Mutex()
+    private val jobLock = Any()
     private var streamJob: Job? = null
-    private var activeConn: UsbDeviceConnection? = null
-    private var claimedVsInterface: UsbInterface? = null
+    @Volatile
+    private var activeDeviceId: Int? = null
+    private val configCache = ConcurrentHashMap<Int, UvcDescriptorParser.UvcConfig>()
 
     private val latestJpegRef = AtomicReference<ByteArray?>(null)
 
     fun latestJpegFrame(): ByteArray? = latestJpegRef.get()
 
     fun inspectConfig(device: UsbDevice): UvcDescriptorParser.UvcConfig? {
-        if (!usbManager.hasPermission(device)) return null
-        val conn = usbManager.openDevice(device) ?: return null
+        if (!usbManager.hasPermission(device)) {
+            configCache.remove(device.deviceId)
+            return null
+        }
+        // Avoid re-opening USB device while it is actively streaming on the same deviceId
+        val isStreamingThisDevice = activeDeviceId == device.deviceId &&
+            synchronized(jobLock) { streamJob?.isActive == true }
+        if (isStreamingThisDevice) {
+            configCache[device.deviceId]?.let { return it }
+        }
+        val conn = usbManager.openDevice(device) ?: return configCache[device.deviceId]
         return try {
-            UvcDescriptorParser.parse(conn.rawDescriptors)
+            val parsed = UvcDescriptorParser.parse(conn.rawDescriptors)
+            if (parsed != null) {
+                configCache[device.deviceId] = parsed
+            }
+            parsed
         } finally {
             conn.close()
         }
@@ -83,89 +103,107 @@ class UvcCameraEngine(private val usbManager: UsbManager) {
         onFrame: (ByteArray) -> Unit,
         onError: (String) -> Unit
     ) {
-        stopStreaming()
-        streamJob = scope.launch {
-            try {
-                if (!usbManager.hasPermission(device)) {
-                    throw IOException("请先授权访问 USB 高拍仪设备")
-                }
-                val conn = usbManager.openDevice(device)
-                    ?: throw IOException("无法打开 USB 高拍仪连接")
-                activeConn = conn
+        val prevJob: Job?
+        synchronized(jobLock) {
+            prevJob = streamJob
+            prevJob?.cancel()
+            UvcNativeBridge.nativeStopIsoStream()
+            streamJob = scope.launch {
+                // Ensure the previous coroutine finishes releasing its USB handle and native loop before locking
+                prevJob?.cancelAndJoin()
+                if (!isActive) return@launch
+                streamMutex.withLock {
+                    if (!isActive) return@withLock
+                    var localConn: UsbDeviceConnection? = null
+                    var localVsIntf: UsbInterface? = null
+                    try {
+                        if (!usbManager.hasPermission(device)) {
+                            throw IOException("请先授权访问 USB 高拍仪设备")
+                        }
+                        val conn = usbManager.openDevice(device)
+                            ?: throw IOException("无法打开 USB 高拍仪连接")
+                        localConn = conn
+                        activeDeviceId = device.deviceId
 
-                val config = UvcDescriptorParser.parse(conn.rawDescriptors)
-                    ?: throw IOException("未解析到标准 UVC MJPEG 视频流（该设备可能不是免驱 UVC 高拍仪）")
+                        val config = UvcDescriptorParser.parse(conn.rawDescriptors)
+                            ?: throw IOException("未解析到标准 UVC MJPEG 视频流（该设备可能不是免驱 UVC 高拍仪）")
+                        configCache[device.deviceId] = config
 
-                val frame = desiredFrame ?: config.pickBestDocumentFrame()
-                    ?: throw IOException("高拍仪未提供兼容的 MJPEG 分辨率")
+                        val frame = desiredFrame ?: config.pickBestDocumentFrame()
+                            ?: throw IOException("高拍仪未提供兼容的 MJPEG 分辨率")
 
-                // Claim Video Streaming interface (alt 0 first for probe/commit)
-                val vsIntf = findUsbInterface(device, config.streamingInterfaceNumber, 0)
-                    ?: findUsbInterface(device, config.streamingInterfaceNumber, -1)
-                    ?: throw IOException("未找到 UVC 视频流接口")
+                        // Claim Video Streaming interface (alt 0 first for probe/commit)
+                        val vsIntf = findUsbInterface(device, config.streamingInterfaceNumber, 0)
+                            ?: findUsbInterface(device, config.streamingInterfaceNumber, -1)
+                            ?: throw IOException("未找到 UVC 视频流接口")
 
-                if (!conn.claimInterface(vsIntf, true)) {
-                    throw IOException("无法占用高拍仪视频流接口")
-                }
-                claimedVsInterface = vsIntf
+                        if (!conn.claimInterface(vsIntf, true)) {
+                            throw IOException("无法占用高拍仪视频流接口")
+                        }
+                        localVsIntf = vsIntf
 
-                // Negotiate VS_PROBE_CONTROL & VS_COMMIT_CONTROL (UVC 1.1 26-byte block)
-                val maxPayload = negotiateProbeCommit(conn, config.streamingInterfaceNumber, frame)
-                val alt = config.pickAltForPayload(maxPayload)
-                    ?: throw IOException("未找到可用的高拍仪视频传输端点")
+                        // Negotiate VS_PROBE_CONTROL & VS_COMMIT_CONTROL (UVC 1.1 26-byte block)
+                        val maxPayload = negotiateProbeCommit(conn, config.streamingInterfaceNumber, frame)
+                        val alt = config.pickAltForPayload(maxPayload)
+                            ?: throw IOException("未找到可用的高拍仪视频传输端点")
 
-                Log.i(TAG, "Starting UVC stream ${frame.label} via ${if (alt.isBulk) "BULK" else "ISO"} alt=${alt.altSetting} ep=0x${alt.endpointAddress.toString(16)} maxPkt=${alt.maxPacketSize}")
+                        Log.i(
+                            TAG,
+                            "Starting UVC stream ${frame.label} via ${if (alt.isBulk) "BULK" else "ISO"} " +
+                                "alt=${alt.altSetting} ep=0x${alt.endpointAddress.toString(16)} maxPkt=${alt.maxPacketSize}"
+                        )
 
-                if (alt.isBulk) {
-                    runBulkLoop(conn, device, alt, onFrame)
-                } else {
-                    if (!UvcNativeBridge.isAvailable) {
-                        throw IOException("原生 UVC 引擎未能加载")
-                    }
-                    val rc = UvcNativeBridge.nativeStartIsoStream(
-                        fd = conn.fileDescriptor,
-                        interfaceNumber = alt.interfaceNumber,
-                        altSetting = alt.altSetting,
-                        endpointAddress = alt.endpointAddress,
-                        maxPacketSize = alt.maxPacketSize,
-                        callback = object : UvcNativeBridge.FrameCallback {
-                            override fun onMjpegFrame(jpegBytes: ByteArray) {
-                                latestJpegRef.set(jpegBytes)
-                                onFrame(jpegBytes)
+                        if (alt.isBulk) {
+                            runBulkLoop(conn, device, alt, isStillActive = { isActive }, onFrame = onFrame)
+                        } else {
+                            if (!UvcNativeBridge.isAvailable) {
+                                throw IOException("原生 UVC 引擎未能加载")
+                            }
+                            val rc = UvcNativeBridge.nativeStartIsoStream(
+                                fd = conn.fileDescriptor,
+                                interfaceNumber = alt.interfaceNumber,
+                                altSetting = alt.altSetting,
+                                endpointAddress = alt.endpointAddress,
+                                maxPacketSize = alt.maxPacketSize,
+                                callback = object : UvcNativeBridge.FrameCallback {
+                                    override fun onMjpegFrame(jpegBytes: ByteArray) {
+                                        latestJpegRef.set(jpegBytes)
+                                        onFrame(jpegBytes)
+                                    }
+                                }
+                            )
+                            if (rc < 0 && isActive) {
+                                throw IOException("高拍仪视频流启动失败 (code=$rc)，请检查 OTG 供电或换低分辨率重试")
                             }
                         }
-                    )
-                    if (rc < 0 && isActive) {
-                        throw IOException("高拍仪视频流启动失败 (code=$rc)，请检查 OTG 供电或换低分辨率重试")
+                    } catch (e: Exception) {
+                        Log.e(TAG, "UVC stream error", e)
+                        if (isActive) {
+                            onError(e.message ?: "高拍仪连接异常")
+                        }
+                    } finally {
+                        if (activeDeviceId == device.deviceId) {
+                            activeDeviceId = null
+                        }
+                        if (localConn != null) {
+                            if (localVsIntf != null) runCatching { localConn.releaseInterface(localVsIntf) }
+                            runCatching { localConn.close() }
+                        }
                     }
                 }
-            } catch (e: Exception) {
-                Log.e(TAG, "UVC stream error", e)
-                if (isActive) {
-                    onError(e.message ?: "高拍仪连接异常")
-                }
-            } finally {
-                releaseInternal()
             }
         }
     }
 
     fun stopStreaming() {
-        UvcNativeBridge.nativeStopIsoStream()
-        streamJob?.cancel()
-        streamJob = null
-        releaseInternal()
-    }
-
-    private fun releaseInternal() {
-        val conn = activeConn
-        val intf = claimedVsInterface
-        activeConn = null
-        claimedVsInterface = null
-        if (conn != null) {
-            if (intf != null) runCatching { conn.releaseInterface(intf) }
-            runCatching { conn.close() }
+        val job: Job?
+        synchronized(jobLock) {
+            job = streamJob
+            streamJob = null
         }
+        activeDeviceId = null
+        UvcNativeBridge.nativeStopIsoStream()
+        job?.cancel()
     }
 
     /**
@@ -220,6 +258,7 @@ class UvcCameraEngine(private val usbManager: UsbManager) {
         conn: UsbDeviceConnection,
         device: UsbDevice,
         alt: UvcDescriptorParser.UvcStreamingAlt,
+        isStillActive: () -> Boolean,
         onFrame: (ByteArray) -> Unit
     ) {
         val intf = findUsbInterface(device, alt.interfaceNumber, alt.altSetting)
@@ -238,8 +277,10 @@ class UvcCameraEngine(private val usbManager: UsbManager) {
         val readBuf = ByteArray(16 * 1024)
         val frameBaos = ByteArrayOutputStream(256 * 1024)
         var lastFid = -1
+        var frameError = false
+        val maxFrameBytes = 6 * 1024 * 1024
 
-        while (streamJob?.isActive == true) {
+        while (isStillActive()) {
             val n = conn.bulkTransfer(ep, readBuf, readBuf.size, 1000)
             if (n <= 2) continue
             val hdrLen = readBuf[0].toInt() and 0xFF
@@ -247,23 +288,46 @@ class UvcCameraEngine(private val usbManager: UsbManager) {
             if (hdrLen in 2..n) {
                 val fid = flags and 0x01
                 val eof = (flags and 0x02) != 0
-                if (lastFid != -1 && fid != lastFid && frameBaos.size() > 256) {
-                    val data = frameBaos.toByteArray()
-                    if (data[0] == 0xFF.toByte() && data[1] == 0xD8.toByte()) {
-                        latestJpegRef.set(data)
-                        onFrame(data)
+                val err = (flags and 0x40) != 0
+
+                if (lastFid != -1 && fid != lastFid) {
+                    if (!frameError && frameBaos.size() > 256) {
+                        val raw = frameBaos.toByteArray()
+                        if (raw[0] == 0xFF.toByte() && raw[1] == 0xD8.toByte()) {
+                            val jpeg = injectMjpegDhtIfNeeded(raw)
+                            latestJpegRef.set(jpeg)
+                            onFrame(jpeg)
+                        }
                     }
                     frameBaos.reset()
+                    frameError = false
                 }
                 lastFid = fid
-                frameBaos.write(readBuf, hdrLen, n - hdrLen)
-                if (eof && frameBaos.size() > 256) {
-                    val data = frameBaos.toByteArray()
-                    if (data[0] == 0xFF.toByte() && data[1] == 0xD8.toByte()) {
-                        latestJpegRef.set(data)
-                        onFrame(data)
+
+                if (err) {
+                    frameError = true
+                    continue
+                }
+                val payloadLen = n - hdrLen
+                if (!frameError && payloadLen > 0) {
+                    if (frameBaos.size() + payloadLen <= maxFrameBytes) {
+                        frameBaos.write(readBuf, hdrLen, payloadLen)
+                    } else {
+                        frameError = true
+                    }
+                }
+
+                if (eof) {
+                    if (!frameError && frameBaos.size() > 256) {
+                        val raw = frameBaos.toByteArray()
+                        if (raw[0] == 0xFF.toByte() && raw[1] == 0xD8.toByte()) {
+                            val jpeg = injectMjpegDhtIfNeeded(raw)
+                            latestJpegRef.set(jpeg)
+                            onFrame(jpeg)
+                        }
                     }
                     frameBaos.reset()
+                    frameError = false
                 }
             }
         }
@@ -281,5 +345,62 @@ class UvcCameraEngine(private val usbManager: UsbManager) {
 
     companion object {
         private const val TAG = "UvcCameraEngine"
+
+        internal fun injectMjpegDhtIfNeeded(raw: ByteArray): ByteArray {
+            var hasDht = false
+            var sosOffset = -1
+            var i = 2
+            while (i + 1 < raw.size) {
+                if (raw[i] == 0xFF.toByte()) {
+                    val marker = raw[i + 1].toInt() and 0xFF
+                    if (marker == 0xC4) {
+                        hasDht = true
+                        break
+                    }
+                    if (marker == 0xDA) {
+                        sosOffset = i
+                        break
+                    }
+                }
+                i++
+            }
+            if (hasDht || sosOffset <= 2) return raw
+            val out = ByteArray(raw.size + MJPEG_DHT.size)
+            System.arraycopy(raw, 0, out, 0, sosOffset)
+            System.arraycopy(MJPEG_DHT, 0, out, sosOffset, MJPEG_DHT.size)
+            System.arraycopy(raw, sosOffset, out, sosOffset + MJPEG_DHT.size, raw.size - sosOffset)
+            return out
+        }
+        private val MJPEG_DHT = byteArrayOf(
+            0xFF.toByte(), 0xC4.toByte(), 0x01, 0xA2.toByte(),
+            0x00, 0x00, 0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B,
+            0x01, 0x00, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B,
+            0x10, 0x00, 0x02, 0x01, 0x03, 0x03, 0x02, 0x04, 0x03, 0x05, 0x05, 0x04, 0x04, 0x00, 0x00, 0x01, 0x7D,
+            0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07,
+            0x22, 0x71, 0x14, 0x32, 0x81.toByte(), 0x91.toByte(), 0xA1.toByte(), 0x08, 0x23, 0x42, 0xB1.toByte(), 0xC1.toByte(), 0x15, 0x52, 0xD1.toByte(), 0xF0.toByte(),
+            0x24, 0x33, 0x62, 0x72, 0x82.toByte(), 0x09, 0x0A, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x25, 0x26, 0x27, 0x28,
+            0x29, 0x2A, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
+            0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+            0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x83.toByte(), 0x84.toByte(), 0x85.toByte(), 0x86.toByte(), 0x87.toByte(), 0x88.toByte(), 0x89.toByte(),
+            0x8A.toByte(), 0x92.toByte(), 0x93.toByte(), 0x94.toByte(), 0x95.toByte(), 0x96.toByte(), 0x97.toByte(), 0x98.toByte(), 0x99.toByte(), 0x9A.toByte(), 0xA2.toByte(), 0xA3.toByte(), 0xA4.toByte(), 0xA5.toByte(), 0xA6.toByte(), 0xA7.toByte(),
+            0xA8.toByte(), 0xA9.toByte(), 0xAA.toByte(), 0xB2.toByte(), 0xB3.toByte(), 0xB4.toByte(), 0xB5.toByte(), 0xB6.toByte(), 0xB7.toByte(), 0xB8.toByte(), 0xB9.toByte(), 0xBA.toByte(), 0xC2.toByte(), 0xC3.toByte(), 0xC4.toByte(), 0xC5.toByte(),
+            0xC6.toByte(), 0xC7.toByte(), 0xC8.toByte(), 0xC9.toByte(), 0xCA.toByte(), 0xD2.toByte(), 0xD3.toByte(), 0xD4.toByte(), 0xD5.toByte(), 0xD6.toByte(), 0xD7.toByte(), 0xD8.toByte(), 0xD9.toByte(), 0xDA.toByte(), 0xE1.toByte(), 0xE2.toByte(),
+            0xE3.toByte(), 0xE4.toByte(), 0xE5.toByte(), 0xE6.toByte(), 0xE7.toByte(), 0xE8.toByte(), 0xE9.toByte(), 0xEA.toByte(), 0xF1.toByte(), 0xF2.toByte(), 0xF3.toByte(), 0xF4.toByte(), 0xF5.toByte(), 0xF6.toByte(), 0xF7.toByte(), 0xF8.toByte(),
+            0xF9.toByte(), 0xFA.toByte(),
+            0x11, 0x00, 0x02, 0x01, 0x02, 0x04, 0x04, 0x03, 0x04, 0x07, 0x05, 0x04, 0x04, 0x00, 0x01, 0x02, 0x77,
+            0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71,
+            0x13, 0x22, 0x32, 0x81.toByte(), 0x08, 0x14, 0x42, 0x91.toByte(), 0xA1.toByte(), 0xB1.toByte(), 0xC1.toByte(), 0x09, 0x23, 0x33, 0x52, 0xF0.toByte(),
+            0x15, 0x62, 0x72, 0xD1.toByte(), 0x0A, 0x16, 0x24, 0x34, 0xE1.toByte(), 0x25, 0xF1.toByte(), 0x17, 0x18, 0x19, 0x1A, 0x26,
+            0x27, 0x28, 0x29, 0x2A, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+            0x49, 0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
+            0x69, 0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x82.toByte(), 0x83.toByte(), 0x84.toByte(), 0x85.toByte(), 0x86.toByte(), 0x87.toByte(),
+            0x88.toByte(), 0x89.toByte(), 0x8A.toByte(), 0x92.toByte(), 0x93.toByte(), 0x94.toByte(), 0x95.toByte(), 0x96.toByte(), 0x97.toByte(), 0x98.toByte(), 0x99.toByte(), 0x9A.toByte(), 0xA2.toByte(), 0xA3.toByte(), 0xA4.toByte(), 0xA5.toByte(),
+            0xA6.toByte(), 0xA7.toByte(), 0xA8.toByte(), 0xA9.toByte(), 0xAA.toByte(), 0xB2.toByte(), 0xB3.toByte(), 0xB4.toByte(), 0xB5.toByte(), 0xB6.toByte(), 0xB7.toByte(), 0xB8.toByte(), 0xB9.toByte(), 0xBA.toByte(), 0xC2.toByte(), 0xC3.toByte(),
+            0xC4.toByte(), 0xC5.toByte(), 0xC6.toByte(), 0xC7.toByte(), 0xC8.toByte(), 0xC9.toByte(), 0xCA.toByte(), 0xD2.toByte(), 0xD3.toByte(), 0xD4.toByte(), 0xD5.toByte(), 0xD6.toByte(), 0xD7.toByte(), 0xD8.toByte(), 0xD9.toByte(), 0xDA.toByte(),
+            0xE2.toByte(), 0xE3.toByte(), 0xE4.toByte(), 0xE5.toByte(), 0xE6.toByte(), 0xE7.toByte(), 0xE8.toByte(), 0xE9.toByte(), 0xEA.toByte(), 0xF2.toByte(), 0xF3.toByte(), 0xF4.toByte(), 0xF5.toByte(), 0xF6.toByte(), 0xF7.toByte(), 0xF8.toByte(),
+            0xF9.toByte(), 0xFA.toByte()
+        )
     }
 }

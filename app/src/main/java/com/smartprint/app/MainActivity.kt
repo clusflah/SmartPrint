@@ -1,6 +1,9 @@
 package com.smartprint.app
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.net.Uri
 import android.os.Build
@@ -11,15 +14,37 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.smartprint.app.ui.SmartPrintRootScreen
 import com.smartprint.app.ui.SmartPrintViewModel
 import com.smartprint.app.ui.theme.SmartPrintTheme
+import kotlinx.coroutines.launch
 import java.io.File
 
 class MainActivity : ComponentActivity() {
 
     private val viewModel: SmartPrintViewModel by viewModels()
     private var pendingCameraFile: File? = null
+    private var pendingPhoneCameraScan: Boolean = false
+
+    private val requestCameraPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted: Boolean ->
+        val permanentlyDenied = !granted && !shouldShowRequestPermissionRationale(Manifest.permission.CAMERA)
+        if (pendingPhoneCameraScan) {
+            pendingPhoneCameraScan = false
+            if (granted) {
+                launchPhoneCameraScan()
+            } else {
+                viewModel.onCameraPermissionResult(granted = false, permanentlyDenied = permanentlyDenied)
+            }
+        } else {
+            viewModel.onCameraPermissionResult(granted = granted, permanentlyDenied = permanentlyDenied)
+        }
+    }
 
     private val openDocOrImageLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -55,10 +80,25 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun launchPhoneCameraScan() {
+        val (file, uri) = viewModel.createCameraCaptureTarget()
+        pendingCameraFile = file
+        takePictureLauncher.launch(uri)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         handleIncomingIntent(intent)
+
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                viewModel.requestCameraPermissionTrigger.collect {
+                    pendingPhoneCameraScan = false
+                    requestCameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                }
+            }
+        }
 
         setContent {
             SmartPrintTheme {
@@ -83,9 +123,14 @@ class MainActivity : ComponentActivity() {
                         openImageForOcrLauncher.launch(arrayOf("image/*"))
                     },
                     onLaunchCameraScan = {
-                        val (file, uri) = viewModel.createCameraCaptureTarget()
-                        pendingCameraFile = file
-                        takePictureLauncher.launch(uri)
+                        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+                            PackageManager.PERMISSION_GRANTED
+                        ) {
+                            launchPhoneCameraScan()
+                        } else {
+                            pendingPhoneCameraScan = true
+                            requestCameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                        }
                     },
                     onShareFile = { uri, mime ->
                         val shareIntent = Intent(Intent.ACTION_SEND).apply {
@@ -99,10 +144,23 @@ class MainActivity : ComponentActivity() {
                         runCatching {
                             startActivity(Intent(Settings.ACTION_PRINT_SETTINGS))
                         }
+                    },
+                    onOpenAppSettings = {
+                        runCatching {
+                            val settingsIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                data = Uri.fromParts("package", packageName, null)
+                            }
+                            startActivity(settingsIntent)
+                        }
                     }
                 )
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        viewModel.onAppResumed()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -115,7 +173,13 @@ class MainActivity : ComponentActivity() {
         if (intent == null) return
         when (intent.action) {
             UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
-                viewModel.refreshPrinters()
+                val attachedDevice = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+                }
+                viewModel.onUsbDeviceAttached(attachedDevice)
             }
 
             Intent.ACTION_VIEW -> {
