@@ -1,6 +1,7 @@
 package com.smartprint.app.ui
 
 import android.graphics.Bitmap
+import android.graphics.Matrix
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -90,8 +91,9 @@ private enum class DragTarget {
 }
 
 /**
- * Interactive 4-corner perspective crop & straightening editor with edge-midpoint handles
- * and a live zoom magnifying loupe for millimeter-accurate alignment.
+ * Interactive 4-corner perspective crop & straightening editor with edge-midpoint handles,
+ * upright rotation display matching [page.rotationDeg], reversible quad coordinate mapping,
+ * and a live zoom magnifying loupe.
  */
 @Composable
 fun DocumentCropScreen(
@@ -104,41 +106,58 @@ fun DocumentCropScreen(
 ) {
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
+    val displayRot = ((page.rotationDeg % 360) + 360) % 360
 
     BackHandler(enabled = !isApplying) { onCancel() }
 
-    var sourceBmp by remember(page.originalFile.absolutePath) { mutableStateOf<Bitmap?>(null) }
+    var originalBmp by remember(page.originalFile.absolutePath) { mutableStateOf<Bitmap?>(null) }
+    var displayBmp by remember(page.originalFile.absolutePath, displayRot) { mutableStateOf<Bitmap?>(null) }
     var isDetecting by remember { mutableStateOf(false) }
 
-    var quad by remember(page.id) {
-        mutableStateOf(
-            page.cropQuad ?: page.autoDetectedQuad ?: DocumentQuad.FULL_PAGE
-        )
+    // Edited in rotated display coordinates; mapped back to originalFile coords onApply
+    var quad by remember(page.id, displayRot) {
+        val baseOrig = page.cropQuad ?: page.autoDetectedQuad ?: DocumentQuad.FULL_PAGE
+        mutableStateOf(DocumentRectifier.rotateQuad(baseOrig, displayRot))
     }
 
-    DisposableEffect(page.originalFile.absolutePath) {
-        var loaded: Bitmap? = null
+    DisposableEffect(page.originalFile.absolutePath, displayRot) {
+        var loadedOrig: Bitmap? = null
+        var loadedDisp: Bitmap? = null
         val job = scope.launch {
-            val bmp = withContext(Dispatchers.IO) {
-                ScanDocumentExporter.decodeUprightScaled(page.originalFile, maxDim = 1600)
+            val (orig, disp) = withContext(Dispatchers.IO) {
+                val upright = ScanDocumentExporter.decodeUprightScaled(page.originalFile, maxDim = 1600)
+                val rotated = if (upright != null && displayRot != 0) {
+                    val m = Matrix().apply { postRotate(displayRot.toFloat()) }
+                    Bitmap.createBitmap(upright, 0, 0, upright.width, upright.height, m, true)
+                } else {
+                    upright
+                }
+                upright to rotated
             }
-            loaded = bmp
-            sourceBmp = bmp
-            // If page has neither manual crop nor cached auto-detected quad yet, auto-detect on open
-            if (bmp != null && page.cropQuad == null && page.autoDetectedQuad == null) {
+            loadedOrig = orig
+            loadedDisp = disp
+            originalBmp = orig
+            displayBmp = disp
+
+            if (orig != null && page.cropQuad == null && page.autoDetectedQuad == null) {
                 isDetecting = true
-                val detected = withContext(Dispatchers.Default) {
-                    DocumentRectifier.detectDocumentQuad(bmp)
+                val detectedOrig = withContext(Dispatchers.Default) {
+                    DocumentRectifier.detectDocumentQuad(orig)
                 }
                 isDetecting = false
-                if (detected != null) {
-                    quad = detected
+                if (detectedOrig != null) {
+                    quad = DocumentRectifier.rotateQuad(detectedOrig, displayRot)
                 }
             }
         }
         onDispose {
             job.cancel()
-            loaded?.recycle()
+            if (loadedDisp != null && loadedDisp !== loadedOrig && !loadedDisp!!.isRecycled) {
+                loadedDisp!!.recycle()
+            }
+            if (loadedOrig != null && !loadedOrig!!.isRecycled) {
+                loadedOrig!!.recycle()
+            }
         }
     }
 
@@ -147,8 +166,8 @@ fun DocumentCropScreen(
     var loupePoint by remember { mutableStateOf<NormalizedPoint?>(null) }
     var activeHandleIndex by remember { mutableIntStateOf(-1) }
 
-    val imageRect = remember(sourceBmp, canvasSize) {
-        val bmp = sourceBmp
+    val imageRect = remember(displayBmp, canvasSize) {
+        val bmp = displayBmp
         if (bmp == null || canvasSize.width <= 0 || canvasSize.height <= 0) {
             Rect.Zero
         } else {
@@ -223,7 +242,7 @@ fun DocumentCropScreen(
                     .onSizeChanged { canvasSize = it },
                 contentAlignment = Alignment.Center
             ) {
-                val bmp = sourceBmp
+                val bmp = displayBmp
                 if (bmp != null && !bmp.isRecycled && imageRect.width > 1f) {
                     val imgBitmap = remember(bmp) { bmp.asImageBitmap() }
 
@@ -371,7 +390,6 @@ fun DocumentCropScreen(
                                 )
                             }
                     ) {
-                        // Draw original upright photo
                         drawImage(
                             image = imgBitmap,
                             dstOffset = IntOffset(imageRect.left.roundToInt(), imageRect.top.roundToInt()),
@@ -383,7 +401,6 @@ fun DocumentCropScreen(
                         val br = toCanvas(quad.bottomRight)
                         val bl = toCanvas(quad.bottomLeft)
 
-                        // Dark scrim outside the selected document quadrilateral
                         val scrimPath = Path().apply {
                             fillType = PathFillType.EvenOdd
                             addRect(imageRect)
@@ -395,7 +412,6 @@ fun DocumentCropScreen(
                         }
                         drawPath(scrimPath, color = Color.Black.copy(alpha = 0.54f))
 
-                        // Subtle 3x3 alignment grid inside the quad (helps align lines & margins)
                         val gridColor = Color(0x5538BDF8)
                         val gridStroke = 1.dp.toPx()
                         for (i in 1..2) {
@@ -409,7 +425,6 @@ fun DocumentCropScreen(
                             drawLine(gridColor, topPt, botPt, strokeWidth = gridStroke)
                         }
 
-                        // Bright polygon border
                         val borderPath = Path().apply {
                             moveTo(tl.x, tl.y)
                             lineTo(tr.x, tr.y)
@@ -420,7 +435,6 @@ fun DocumentCropScreen(
                         val accentColor = Color(0xFF38BDF8)
                         drawPath(borderPath, color = accentColor, style = Stroke(width = 2.5.dp.toPx()))
 
-                        // Edge midpoint pills
                         val edgeMidpoints = listOf(
                             Triple(tl, tr, DragTarget.EDGE_TOP),
                             Triple(tr, br, DragTarget.EDGE_RIGHT),
@@ -452,7 +466,6 @@ fun DocumentCropScreen(
                             )
                         }
 
-                        // Corner handles
                         val cornerPts = listOf(tl, tr, br, bl)
                         cornerPts.forEachIndexed { idx, pt ->
                             val isActive = idx == activeHandleIndex
@@ -465,7 +478,6 @@ fun DocumentCropScreen(
                         }
                     }
 
-                    // Live Precision Magnifying Loupe while dragging
                     val activeLoupe = loupePoint
                     if (activeLoupe != null) {
                         val placeOnRight = activeLoupe.x < 0.5f
@@ -495,7 +507,6 @@ fun DocumentCropScreen(
                                     dstOffset = IntOffset.Zero,
                                     dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt())
                                 )
-                                // Crosshair at exact corner coordinate inside the loupe
                                 val crossX = ((cx - left).toFloat() / (right - left).coerceAtLeast(1)) * size.width
                                 val crossY = ((cy - top).toFloat() / (bottom - top).coerceAtLeast(1)) * size.height
                                 val cColor = Color(0xFF38BDF8)
@@ -550,28 +561,27 @@ fun DocumentCropScreen(
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    // Quick preset actions: Auto Detect | Full Image
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceEvenly
                     ) {
                         TextButton(
-                            enabled = !isApplying && !isDetecting && sourceBmp != null,
+                            enabled = !isApplying && !isDetecting && originalBmp != null,
                             onClick = {
-                                val bmp = sourceBmp ?: return@TextButton
+                                val orig = originalBmp ?: return@TextButton
                                 scope.launch {
                                     isDetecting = true
-                                    val detected = withContext(Dispatchers.Default) {
-                                        DocumentRectifier.detectDocumentQuad(bmp)
+                                    val detectedOrig = withContext(Dispatchers.Default) {
+                                        DocumentRectifier.detectDocumentQuad(orig)
                                     }
                                     isDetecting = false
-                                    if (detected != null) {
-                                        quad = detected
+                                    if (detectedOrig != null) {
+                                        quad = DocumentRectifier.rotateQuad(detectedOrig, displayRot)
                                     } else {
-                                        quad = DocumentQuad.defaultInset(0.06f)
+                                        quad = DocumentQuad.defaultInset(0.02f)
                                         snackbarHostState.showSnackbar(
-                                            if (isEnglish) "Weak page borders — drag the 4 corners to adjust"
-                                            else "背景对比度较低，已放置参考框，请拖动四角微调"
+                                            if (isEnglish) "Page already fills frame or low contrast — adjust corners if needed"
+                                            else "页面已接近全画幅或背景对比度较低，已放置贴边参考框"
                                         )
                                     }
                                 }
@@ -591,7 +601,6 @@ fun DocumentCropScreen(
                         }
                     }
 
-                    // Cancel / Apply Row
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -608,7 +617,8 @@ fun DocumentCropScreen(
                         }
                         Button(
                             onClick = {
-                                val resultQuad = quad.takeUnless { it.isFullPage(0.008f) }
+                                val origQuad = DocumentRectifier.unrotateQuad(quad, displayRot)
+                                val resultQuad = origQuad.takeUnless { it.isFullPage(0.008f) }
                                 onApply(resultQuad)
                             },
                             enabled = !isApplying && !isDetecting,

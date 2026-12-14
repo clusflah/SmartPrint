@@ -621,4 +621,169 @@ class SmartPrintCoreTest {
             assertEquals(dst[i * 2 + 1], py, 1e-4)
         }
     }
+
+    @Test
+    fun `DocumentRectifier detects 95 percent high-coverage A4 doc without snapping to red header or text`() {
+        val w = 320
+        val h = 240
+        val argb = IntArray(w * h) { 0xFF181A1E.toInt() } // dark high-speed scanner mat
+
+        // 95% coverage white A4 sheet: 3% margin left/right/top/bottom
+        val x0 = 10; val x1 = 310
+        val y0 = 8;  val y1 = 232
+        for (y in y0 until y1) {
+            for (x in x0 until x1) {
+                argb[y * w + x] = 0xFFF5F5F2.toInt()
+            }
+        }
+        // Thick red official header rule inside paper
+        for (y in 48..52) {
+            for (x in 32..288) {
+                argb[y * w + x] = 0xFFC62828.toInt()
+            }
+        }
+        // Dense printed Chinese text blocks inside paper
+        for (row in 70..205 step 10) {
+            for (y in row until (row + 5).coerceAtMost(210)) {
+                for (x in 36..284) {
+                    if ((x % 7) != 0) argb[y * w + x] = 0xFF1E1E1E.toInt()
+                }
+            }
+        }
+
+        val detected = DocumentRectifier.detectDocumentQuadFromArgb(argb, w, h)
+        assertNotNull("High-coverage 95% A4 sheet on dark mat must not return null", detected)
+        val q = detected!!
+        assertEquals(x0.toFloat() / w, q.topLeft.x, 0.03f)
+        assertEquals(y0.toFloat() / h, q.topLeft.y, 0.03f)
+        assertEquals(x1.toFloat() / w, q.topRight.x, 0.03f)
+        assertEquals(y0.toFloat() / h, q.topRight.y, 0.03f)
+        assertEquals(x1.toFloat() / w, q.bottomRight.x, 0.03f)
+        assertEquals(y1.toFloat() / h, q.bottomRight.y, 0.03f)
+        assertEquals(x0.toFloat() / w, q.bottomLeft.x, 0.03f)
+        assertEquals(y1.toFloat() / h, q.bottomLeft.y, 0.03f)
+    }
+
+    @Test
+    fun `DocumentRectifier ignores strong interior black table box and locks onto outer paper edges`() {
+        val w = 320
+        val h = 400
+        val argb = IntArray(w * h) { 0xFF3E342E.toInt() } // dark desk
+
+        // Outer white paper: 12%..88%
+        val px0 = 38; val px1 = 282
+        val py0 = 48; val py1 = 352
+        for (y in py0 until py1) {
+            for (x in px0 until px1) {
+                argb[y * w + x] = 0xFFF3F2EC.toInt()
+            }
+        }
+        // High-contrast full-width black table box well inside the paper
+        val tx0 = 76; val tx1 = 244
+        val ty0 = 100; val ty1 = 300
+        for (y in ty0..ty1) {
+            for (x in tx0..tx1) {
+                val onBorder = (y in ty0..(ty0 + 4)) || (y in (ty1 - 4)..ty1) ||
+                    (x in tx0..(tx0 + 4)) || (x in (tx1 - 4)..tx1)
+                if (onBorder) argb[y * w + x] = 0xFF101010.toInt()
+            }
+        }
+
+        val detected = DocumentRectifier.detectDocumentQuadFromArgb(argb, w, h)
+        assertNotNull(detected)
+        val q = detected!!
+        assertEquals(px0.toFloat() / w, q.topLeft.x, 0.035f)
+        assertEquals(py0.toFloat() / h, q.topLeft.y, 0.035f)
+        assertEquals(px1.toFloat() / w, q.bottomRight.x, 0.035f)
+        assertEquals(py1.toFloat() / h, q.bottomRight.y, 0.035f)
+    }
+
+    @Test
+    fun `DocumentRectifier handles high-coverage document with one side flush against frame`() {
+        val w = 320
+        val h = 240
+        val argb = IntArray(w * h) { 0xFF1A1D22.toInt() }
+
+        // Right side flush with frame (x1 = w), other 3 sides have narrow dark strips
+        val x0 = 14; val x1 = w
+        val y0 = 10; val y1 = 228
+        for (y in y0 until y1) {
+            for (x in x0 until x1) {
+                argb[y * w + x] = 0xFFF4F4F0.toInt()
+            }
+        }
+
+        val detected = DocumentRectifier.detectDocumentQuadFromArgb(argb, w, h)
+        assertNotNull("Flush-side high-coverage document should still be detected", detected)
+        val q = detected!!
+        assertEquals(x0.toFloat() / w, q.topLeft.x, 0.035f)
+        assertEquals(y0.toFloat() / h, q.topLeft.y, 0.035f)
+        assertEquals(1.0f, q.topRight.x, 0.03f)
+        assertEquals(y1.toFloat() / h, q.bottomLeft.y, 0.035f)
+    }
+
+    @Test
+    fun `DocumentRectifier rotateQuad and unrotateQuad roundtrip losslessly for 0 90 180 270`() {
+        val orig = DocumentQuad(
+            topLeft = NormalizedPoint(0.08f, 0.12f),
+            topRight = NormalizedPoint(0.91f, 0.15f),
+            bottomRight = NormalizedPoint(0.88f, 0.92f),
+            bottomLeft = NormalizedPoint(0.05f, 0.87f)
+        )
+        for (deg in listOf(0, 90, 180, 270)) {
+            val rotated = DocumentRectifier.rotateQuad(orig, deg)
+            assertTrue("Rotated quad at $deg must remain convex", rotated.isConvex())
+            val restored = DocumentRectifier.unrotateQuad(rotated, deg)
+            assertEquals(orig.topLeft.x, restored.topLeft.x, 1e-4f)
+            assertEquals(orig.topLeft.y, restored.topLeft.y, 1e-4f)
+            assertEquals(orig.topRight.x, restored.topRight.x, 1e-4f)
+            assertEquals(orig.topRight.y, restored.topRight.y, 1e-4f)
+            assertEquals(orig.bottomRight.x, restored.bottomRight.x, 1e-4f)
+            assertEquals(orig.bottomRight.y, restored.bottomRight.y, 1e-4f)
+            assertEquals(orig.bottomLeft.x, restored.bottomLeft.x, 1e-4f)
+            assertEquals(orig.bottomLeft.y, restored.bottomLeft.y, 1e-4f)
+        }
+    }
+
+    @Test
+    fun `DocumentRectifier detects 96_5 percent ultra-narrow dark border doc narrower than closeRadius`() {
+        val w = 300
+        val h = 225
+        val argb = IntArray(w * h) { 0xFF15171A.toInt() } // pitch dark desk mat
+
+        // Ultra-narrow 4px (~1.7%) dark border on top/bottom and 5px (~1.7%) on left/right (narrower than closeRadius=7!)
+        val x0 = 5; val x1 = 295
+        val y0 = 4; val y1 = 221
+        for (y in y0 until y1) {
+            for (x in x0 until x1) {
+                argb[y * w + x] = 0xFFF2F2EE.toInt()
+            }
+        }
+        // Bold dark/red official header rule inside paper
+        for (y in 42..46) {
+            for (x in 28..272) {
+                argb[y * w + x] = 0xFFB71C1C.toInt()
+            }
+        }
+        // Dense printed Chinese text lines
+        for (row in 62..195 step 9) {
+            for (y in row until (row + 4).coerceAtMost(200)) {
+                for (x in 30..270) {
+                    if ((x % 6) != 0) argb[y * w + x] = 0xFF202020.toInt()
+                }
+            }
+        }
+
+        val detected = DocumentRectifier.detectDocumentQuadFromArgb(argb, w, h)
+        assertNotNull("96.5% coverage A4 doc with 4-5px dark border must still be detected", detected)
+        val q = detected!!
+        assertEquals(x0.toFloat() / w, q.topLeft.x, 0.03f)
+        assertEquals(y0.toFloat() / h, q.topLeft.y, 0.03f)
+        assertEquals(x1.toFloat() / w, q.topRight.x, 0.03f)
+        assertEquals(y0.toFloat() / h, q.topRight.y, 0.03f)
+        assertEquals(x1.toFloat() / w, q.bottomRight.x, 0.03f)
+        assertEquals(y1.toFloat() / h, q.bottomRight.y, 0.03f)
+        assertEquals(x0.toFloat() / w, q.bottomLeft.x, 0.03f)
+        assertEquals(y1.toFloat() / h, q.bottomLeft.y, 0.03f)
+    }
 }

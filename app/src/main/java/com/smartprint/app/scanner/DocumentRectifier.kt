@@ -22,21 +22,18 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * 100% offline, zero-GMS document boundary detector and perspective rectifier.
+ * 100% offline, zero-GMS, pure-Kotlin document boundary detector and perspective rectifier.
  *
  * Detection pipeline:
  * 1. Downscale to ~300px working resolution (area-averaged).
- * 2. Separable morphological closing on RGB + Luma to suppress printed text while keeping page edges.
- * 3. Dominant-channel RGB + Luma Sobel gradients with Non-Maximum Suppression (NMS).
- * 4. Dual candidate generators:
- *    - Strategy A: Oriented Hough Transform line detection + quad intersection.
- *    - Strategy B: Paper-likeness foreground segmentation + convex hull -> 4-vertex simplification.
- * 5. Unified multi-cue quadrilateral scorer (4-side directional edge alignment, coverage,
- *    inside-vs-outside brightness/color transition, area & right-angle regularity).
- *
- * Rectification pipeline:
- * - Perspective projective transform (Skia native Matrix.setPolyToPoly on Android, plus exact
- *   inverse-homography bilinear sampler for fallback and pure-JVM verification).
+ * 2. Model center paper appearance (P75..P90 bright low-chroma pixels) & outer-border background.
+ * 3. Multi-strategy candidate generation:
+ *    - Strategy 0 (Primary): Border-seeded background flood-fill -> complement hull -> 4-corner quad
+ *      (immune to interior text, red header rules, tables, and supports 90%..99% high-coverage sheets).
+ *    - Strategy A: Heavy morphological closing (erases thick headers/text) -> oriented Hough quad.
+ *    - Strategy B: Multi-threshold paper-likeness segmentation -> convex hull quad.
+ * 4. Unified multi-cue scorer with signed outward-to-inward polarity, Outside-is-Paper rejection,
+ *    and high-coverage edge-hugging support.
  */
 object DocumentRectifier {
 
@@ -51,6 +48,7 @@ object DocumentRectifier {
      * Returns normalized [0..1] corners (TL, TR, BR, BL), or null if no confident document boundary is found.
      */
     fun detectDocumentQuad(bitmap: Bitmap): DocumentQuad? {
+
         if (bitmap.width < 32 || bitmap.height < 32) return null
         val scale = WORK_MAX_DIM.toFloat() / max(bitmap.width, bitmap.height).toFloat()
         val targetW = max(32, (bitmap.width * scale).roundToInt()).coerceAtMost(bitmap.width)
@@ -77,7 +75,6 @@ object DocumentRectifier {
     fun detectDocumentQuadFromArgb(argb: IntArray, width: Int, height: Int): DocumentQuad? {
         if (width < 32 || height < 32 || argb.size < width * height) return null
 
-        // 1. Area-averaged downscale if larger than WORK_MAX_DIM
         val (w, h, workArgb) = if (max(width, height) > WORK_MAX_DIM) {
             downscaleArea(argb, width, height, WORK_MAX_DIM)
         } else {
@@ -85,11 +82,11 @@ object DocumentRectifier {
         }
         val n = w * h
 
-        // 2. Extract R, G, B, Luma, and Chroma
         val r = FloatArray(n)
         val g = FloatArray(n)
         val b = FloatArray(n)
         val luma = FloatArray(n)
+        val rawPaperScore = FloatArray(n)
         for (i in 0 until n) {
             val c = workArgb[i]
             val rv = ((c ushr 16) and 0xFF).toFloat()
@@ -98,36 +95,27 @@ object DocumentRectifier {
             r[i] = rv
             g[i] = gv
             b[i] = bv
-            luma[i] = 0.299f * rv + 0.587f * gv + 0.114f * bv
+            val lum = 0.299f * rv + 0.587f * gv + 0.114f * bv
+            luma[i] = lum
+            val chroma = max(rv, max(gv, bv)) - min(rv, min(gv, bv))
+            rawPaperScore[i] = lum - 0.35f * chroma
         }
 
-        // 3. Separable morphological closing to wipe out thin dark text while preserving paper edges & book spines
-        val closeRadius = (min(w, h) / 100).coerceIn(2, 3)
+        // Model center paper appearance (robust to dark text & red header rules) and outer border background
+        val model = estimatePaperAndBorderModel(r, g, b, luma, rawPaperScore, w, h)
+
+        // Stronger separable morphological closing to wipe out thick title strokes, red header rules & dense text
+        val closeRadius = (min(w, h) * 0.03f).roundToInt().coerceIn(4, 9)
         val rClosed = morphCloseSeparable(r, w, h, closeRadius)
         val gClosed = morphCloseSeparable(g, w, h, closeRadius)
         val bClosed = morphCloseSeparable(b, w, h, closeRadius)
         val lumaClosed = morphCloseSeparable(luma, w, h, closeRadius)
 
-        // Light 3x3 smoothing to stabilize gradient directions
         val rSmooth = boxBlur3x3(rClosed, w, h)
         val gSmooth = boxBlur3x3(gClosed, w, h)
         val bSmooth = boxBlur3x3(bClosed, w, h)
         val lumaSmooth = boxBlur3x3(lumaClosed, w, h)
 
-        // 4. Dominant-channel RGB + Luma Sobel gradients
-        val gx = FloatArray(n)
-        val gy = FloatArray(n)
-        val mag = FloatArray(n)
-        computeCombinedSobel(rSmooth, gSmooth, bSmooth, lumaSmooth, w, h, gx, gy, mag)
-
-        // Non-maximum suppression along gradient direction
-        val nms = nonMaxSuppression(gx, gy, mag, w, h)
-
-        // Dynamic edge threshold from percentile of non-zero NMS magnitudes
-        val edgeThreshold = computeAdaptiveEdgeThreshold(nms, w, h)
-        if (edgeThreshold <= 2f) return null
-
-        // Precompute paper-likeness map (bright & low-chroma) for inside/outside contrast & segmentation
         val paperScore = FloatArray(n)
         for (i in 0 until n) {
             val maxC = max(rClosed[i], max(gClosed[i], bClosed[i]))
@@ -136,9 +124,68 @@ object DocumentRectifier {
             paperScore[i] = lumaClosed[i] - 0.35f * chroma
         }
 
+        val gx = FloatArray(n)
+        val gy = FloatArray(n)
+        val mag = FloatArray(n)
+        computeCombinedSobel(rSmooth, gSmooth, bSmooth, lumaSmooth, w, h, gx, gy, mag)
+
+        // Preserve un-closed raw channels & gradients near frame edges so thin (2..8px) dark desk strips
+        // on 94%..98% high-coverage documents are never erased by large-radius morphological closing.
+        val rRawSmooth = boxBlur3x3(r, w, h)
+        val gRawSmooth = boxBlur3x3(g, w, h)
+        val bRawSmooth = boxBlur3x3(b, w, h)
+        val lumaRawSmooth = boxBlur3x3(luma, w, h)
+        val rawPaperSmooth = boxBlur3x3(rawPaperScore, w, h)
+        val rawGx = FloatArray(n)
+        val rawGy = FloatArray(n)
+        val rawMag = FloatArray(n)
+        computeCombinedSobel(rRawSmooth, gRawSmooth, bRawSmooth, lumaRawSmooth, w, h, rawGx, rawGy, rawMag)
+
+        val nms = nonMaxSuppression(gx, gy, mag, w, h)
+        var edgeThreshold = computeAdaptiveEdgeThreshold(nms, w, h)
+        if (edgeThreshold <= 1.5f) {
+            val rawNms = nonMaxSuppression(rawGx, rawGy, rawMag, w, h)
+            edgeThreshold = computeAdaptiveEdgeThreshold(rawNms, w, h)
+            if (edgeThreshold <= 1.5f) return null
+        }
+        val borderBand = closeRadius + 3
+
         val candidates = ArrayList<ScoredCandidate>(256)
 
-        // 5A. Strategy A: Oriented Hough Transform -> candidate quads
+        // Strategy 0 (Primary): Border-Seeded Background Flood-Fill -> Complement Hull -> 4-corner quad
+        val floodQuads = detectCandidatesViaBorderFloodFill(r, g, b, rawPaperScore, model, w, h)
+        for (quad in floodQuads) {
+            val score = scoreCandidateQuad(
+                quad = quad,
+                borderEdgeMask = 0,
+                gx = gx,
+                gy = gy,
+                mag = mag,
+                rawGx = rawGx,
+                rawGy = rawGy,
+                rawMag = rawMag,
+                rImg = rSmooth,
+                gImg = gSmooth,
+                bImg = bSmooth,
+                lumaImg = lumaSmooth,
+                paperScore = paperScore,
+                rRawImg = rRawSmooth,
+                gRawImg = gRawSmooth,
+                bRawImg = bRawSmooth,
+                rawPaperScore = rawPaperSmooth,
+                borderBand = borderBand,
+                model = model,
+                edgeThreshold = edgeThreshold,
+                w = w,
+                h = h,
+                fromFloodFill = true
+            )
+            if (score > 0f) {
+                candidates.add(ScoredCandidate(quad, score, 0))
+            }
+        }
+
+        // Strategy A: Oriented Hough Transform on heavily text-erased image
         val houghQuads = detectCandidatesViaHough(gx, gy, nms, edgeThreshold, w, h)
         for (cand in houghQuads) {
             val score = scoreCandidateQuad(
@@ -147,21 +194,31 @@ object DocumentRectifier {
                 gx = gx,
                 gy = gy,
                 mag = mag,
+                rawGx = rawGx,
+                rawGy = rawGy,
+                rawMag = rawMag,
                 rImg = rSmooth,
                 gImg = gSmooth,
                 bImg = bSmooth,
                 lumaImg = lumaSmooth,
                 paperScore = paperScore,
+                rRawImg = rRawSmooth,
+                gRawImg = gRawSmooth,
+                bRawImg = bRawSmooth,
+                rawPaperScore = rawPaperSmooth,
+                borderBand = borderBand,
+                model = model,
                 edgeThreshold = edgeThreshold,
                 w = w,
-                h = h
+                h = h,
+                fromFloodFill = false
             )
             if (score > 0f) {
                 candidates.add(ScoredCandidate(cand.quad, score, cand.borderEdgeMask))
             }
         }
 
-        // 5B. Strategy B: Bright-paper foreground segmentation + convex hull -> 4-corner quad
+        // Strategy B: Bright-paper foreground segmentation + convex hull
         val segQuads = detectCandidatesViaSegmentation(paperScore, w, h)
         for (quad in segQuads) {
             val score = scoreCandidateQuad(
@@ -170,14 +227,24 @@ object DocumentRectifier {
                 gx = gx,
                 gy = gy,
                 mag = mag,
+                rawGx = rawGx,
+                rawGy = rawGy,
+                rawMag = rawMag,
                 rImg = rSmooth,
                 gImg = gSmooth,
                 bImg = bSmooth,
                 lumaImg = lumaSmooth,
                 paperScore = paperScore,
+                rRawImg = rRawSmooth,
+                gRawImg = gRawSmooth,
+                bRawImg = bRawSmooth,
+                rawPaperScore = rawPaperSmooth,
+                borderBand = borderBand,
+                model = model,
                 edgeThreshold = edgeThreshold,
                 w = w,
-                h = h
+                h = h,
+                fromFloodFill = false
             )
             if (score > 0f) {
                 candidates.add(ScoredCandidate(quad, score, 0))
@@ -185,12 +252,40 @@ object DocumentRectifier {
         }
 
         val best = candidates.maxByOrNull { it.score } ?: return null
-        if (best.score < 0.24f) return null
+        if (best.score < 0.22f) return null
 
         val ordered = orderQuadClockwise(best.quad)
-        // If essentially full-frame with weak border usage, skip meaningless micro-crop
-        if (ordered.isFullPage(0.015f)) return null
+        // Only skip if ALL 4 edges are flush with frame AND there is no visible dark border background
+        if (ordered.isFullPage(0.008f) && !model.hasDarkBorder) return null
         return ordered
+    }
+
+    /**
+     * Rotates a normalized [DocumentQuad] clockwise by [rotationDeg] (0/90/180/270)
+     * and re-orders vertices into canonical clockwise TL -> TR -> BR -> BL order.
+     */
+    fun rotateQuad(quad: DocumentQuad, rotationDeg: Int): DocumentQuad {
+        val rot = ((rotationDeg % 360) + 360) % 360
+        if (rot == 0) return orderQuadClockwise(quad)
+        val mapped = quad.asList().map { pt -> rotatePointCw(pt, rot) }
+        return orderPointsClockwise(mapped)
+    }
+
+    /**
+     * Inverse of [rotateQuad]: maps a quad from rotated display space back to originalFile space.
+     */
+    fun unrotateQuad(quad: DocumentQuad, rotationDeg: Int): DocumentQuad {
+        val invRot = ((360 - (rotationDeg % 360)) % 360 + 360) % 360
+        return rotateQuad(quad, invRot)
+    }
+
+    private fun rotatePointCw(pt: NormalizedPoint, rotDeg: Int): NormalizedPoint {
+        return when (rotDeg) {
+            90 -> NormalizedPoint(1f - pt.y, pt.x).clamped()
+            180 -> NormalizedPoint(1f - pt.x, 1f - pt.y).clamped()
+            270 -> NormalizedPoint(pt.y, 1f - pt.x).clamped()
+            else -> pt.clamped()
+        }
     }
 
     /**
@@ -267,7 +362,6 @@ object DocumentRectifier {
             return out
         }
 
-        // Exact pure-Kotlin inverse homography fallback
         val srcPixels = IntArray(source.width * source.height)
         source.getPixels(srcPixels, 0, source.width, 0, 0, source.width, source.height)
         val (dstPixels, rw, rh) = warpArgbBilinear(srcPixels, source.width, source.height, ordered, maxOutputDim)
@@ -298,7 +392,6 @@ object DocumentRectifier {
             outW.toDouble(), outH.toDouble(),
             0.0, outH.toDouble()
         )
-        // Inverse homography: maps destination (x, y) -> source (sx, sy)
         val invH = solveHomography(dstPts, srcPts)
             ?: return Triple(srcArgb.copyOf(), srcW, srcH)
 
@@ -385,7 +478,6 @@ object DocumentRectifier {
             a[r2][6] = -dy * sx; a[r2][7] = -dy * sy; a[r2][8] = dy
         }
 
-        // Gaussian elimination with partial pivoting
         for (col in 0 until 8) {
             var pivot = col
             var maxVal = abs(a[col][col])
@@ -427,12 +519,9 @@ object DocumentRectifier {
     fun orderPointsClockwise(points: List<NormalizedPoint>): DocumentQuad {
         require(points.size == 4)
         val clamped = points.map { it.clamped() }
-        // Sort by y first to separate top pair vs bottom pair, then by x within each pair.
-        // Fallback to sum/diff heuristic if angles are extreme, then verify clockwise winding.
         val cx = clamped.sumOf { it.x.toDouble() }.toFloat() / 4f
         val cy = clamped.sumOf { it.y.toDouble() }.toFloat() / 4f
         val sortedByAngle = clamped.sortedBy { atan2((it.y - cy).toDouble(), (it.x - cx).toDouble()) }
-        // Rotate list so index 0 is Top-Left (minimum x + y)
         var tlIdx = 0
         var bestSum = Float.MAX_VALUE
         for (i in 0 until 4) {
@@ -452,6 +541,15 @@ object DocumentRectifier {
 
     // ==================== Internal CV Helpers ====================
 
+    private data class PaperAppearanceModel(
+        val paperScoreP80: Float,
+        val paperR: Float,
+        val paperG: Float,
+        val paperB: Float,
+        val borderBgScore: Float,
+        val hasDarkBorder: Boolean
+    )
+
     private data class HoughLine(
         val thetaDeg: Int,
         val rho: Double,
@@ -464,7 +562,7 @@ object DocumentRectifier {
 
     private data class RawCandidate(
         val quad: DocumentQuad,
-        val borderEdgeMask: Int // bit 0=top, 1=right, 2=bottom, 3=left
+        val borderEdgeMask: Int
     )
 
     private data class ScoredCandidate(
@@ -472,6 +570,183 @@ object DocumentRectifier {
         val score: Float,
         val borderEdgeMask: Int
     )
+
+    private fun estimatePaperAndBorderModel(
+        r: FloatArray,
+        g: FloatArray,
+        b: FloatArray,
+        luma: FloatArray,
+        rawPaperScore: FloatArray,
+        w: Int,
+        h: Int
+    ): PaperAppearanceModel {
+        // Sample center 60% of image to model bright paper pixels (ignoring dark text/headers)
+        val x0 = (w * 0.20f).roundToInt()
+        val x1 = (w * 0.80f).roundToInt()
+        val y0 = (h * 0.20f).roundToInt()
+        val y1 = (h * 0.80f).roundToInt()
+        val hist = IntArray(256)
+        var centerCount = 0
+        for (y in y0 until y1) {
+            val row = y * w
+            for (x in x0 until x1) {
+                val bin = rawPaperScore[row + x].roundToInt().coerceIn(0, 255)
+                hist[bin]++
+                centerCount++
+            }
+        }
+        val p80 = percentileFromHist(hist, centerCount, 0.80f).toFloat()
+        val p70 = percentileFromHist(hist, centerCount, 0.70f).toFloat()
+
+        var sumR = 0.0
+        var sumG = 0.0
+        var sumB = 0.0
+        var pCnt = 0
+        for (y in y0 until y1) {
+            val row = y * w
+            for (x in x0 until x1) {
+                val idx = row + x
+                if (rawPaperScore[idx] >= p70) {
+                    sumR += r[idx]
+                    sumG += g[idx]
+                    sumB += b[idx]
+                    pCnt++
+                }
+            }
+        }
+        val paperR = if (pCnt > 0) (sumR / pCnt).toFloat() else 235f
+        val paperG = if (pCnt > 0) (sumG / pCnt).toFloat() else 235f
+        val paperB = if (pCnt > 0) (sumB / pCnt).toFloat() else 235f
+
+        // Sample outer 2px border ring to model background desk/mat
+        val borderHist = IntArray(256)
+        var borderCnt = 0
+        var darkBorderCnt = 0
+        val darkThresh = (p80 - 30f).coerceAtLeast(40f)
+        for (y in 0 until h) {
+            val row = y * w
+            val isTopBot = (y <= 1 || y >= h - 2)
+            if (isTopBot) {
+                for (x in 0 until w) {
+                    val ps = rawPaperScore[row + x]
+                    borderHist[ps.roundToInt().coerceIn(0, 255)]++
+                    borderCnt++
+                    if (ps < darkThresh) darkBorderCnt++
+                }
+            } else {
+                for (x in intArrayOf(0, 1, w - 2, w - 1)) {
+                    val ps = rawPaperScore[row + x]
+                    borderHist[ps.roundToInt().coerceIn(0, 255)]++
+                    borderCnt++
+                    if (ps < darkThresh) darkBorderCnt++
+                }
+            }
+        }
+        val bgP25 = percentileFromHist(borderHist, borderCnt, 0.25f).toFloat()
+        val hasDarkBorder = borderCnt > 0 && (darkBorderCnt.toFloat() / borderCnt) >= 0.08f
+        return PaperAppearanceModel(
+            paperScoreP80 = p80,
+            paperR = paperR,
+            paperG = paperG,
+            paperB = paperB,
+            borderBgScore = bgP25,
+            hasDarkBorder = hasDarkBorder
+        )
+    }
+
+    private fun percentileFromHist(hist: IntArray, total: Int, p: Float): Int {
+        if (total <= 0) return 180
+        val target = (total * p).roundToInt().coerceIn(1, total)
+        var acc = 0
+        for (i in 0..255) {
+            acc += hist[i]
+            if (acc >= target) return i
+        }
+        return 255
+    }
+
+    /**
+     * Strategy 0 (Primary): Border-Seeded Background Flood-Fill.
+     * Seeds BFS from non-paper pixels on the 4 image borders and expands inward through background pixels.
+     * Interior text, red header rules, tables, and stamps are completely isolated by the paper margin!
+     */
+    private fun detectCandidatesViaBorderFloodFill(
+        r: FloatArray,
+        g: FloatArray,
+        b: FloatArray,
+        rawPaperScore: FloatArray,
+        model: PaperAppearanceModel,
+        w: Int,
+        h: Int
+    ): List<DocumentQuad> {
+        val gap = model.paperScoreP80 - model.borderBgScore
+        if (gap < 18f) return emptyList()
+
+        val n = w * h
+        val minDim = min(w, h).toFloat()
+        val results = ArrayList<DocumentQuad>(3)
+        val ratios = floatArrayOf(0.45f, 0.58f, 0.70f)
+
+        val queue = IntArray(n)
+        val isBg = BooleanArray(n)
+
+        for (ratio in ratios) {
+            val thresh = model.borderBgScore + gap * ratio
+            val maxColorDist = (gap * 1.4f).coerceIn(55f, 150f)
+            isBg.fill(false)
+            var head = 0
+            var tail = 0
+
+            fun isBackgroundPixel(idx: Int): Boolean {
+                if (rawPaperScore[idx] < thresh) return true
+                val colorDist = abs(r[idx] - model.paperR) + abs(g[idx] - model.paperG) + abs(b[idx] - model.paperB)
+                return colorDist > maxColorDist && rawPaperScore[idx] < model.paperScoreP80 - 15f
+            }
+
+            fun trySeed(idx: Int) {
+                if (!isBg[idx] && isBackgroundPixel(idx)) {
+                    isBg[idx] = true
+                    queue[tail++] = idx
+                }
+            }
+
+            for (x in 0 until w) {
+                trySeed(x)
+                trySeed((h - 1) * w + x)
+            }
+            for (y in 1 until h - 1) {
+                trySeed(y * w)
+                trySeed(y * w + (w - 1))
+            }
+
+            if (tail == 0) continue
+
+            while (head < tail) {
+                val idx = queue[head++]
+                val x = idx % w
+                val y = idx / w
+                if (x > 0) trySeed(idx - 1)
+                if (x < w - 1) trySeed(idx + 1)
+                if (y > 0) trySeed(idx - w)
+                if (y < h - 1) trySeed(idx + w)
+            }
+
+            val bgCount = tail
+            if (bgCount < (n * 0.008).toInt() || bgCount > (n * 0.85).toInt()) continue
+
+            val fgMask = BooleanArray(n) { !isBg[it] }
+            val hull = largestCentralComponentHull(fgMask, w, h, maxAreaRatio = 0.992) ?: continue
+            if (hull.size < 4) continue
+            val quadPx = simplifyConvexHullToQuad(hull) ?: continue
+            val q = orderPointsClockwise(
+                quadPx.map { NormalizedPoint(it.first.toFloat() / w, it.second.toFloat() / h) }
+            )
+            if (isGeometricallyValidQuad(q, w, h, minDim)) {
+                results.add(q)
+            }
+        }
+        return results
+    }
 
     private fun downscaleArea(argb: IntArray, srcW: Int, srcH: Int, maxDim: Int): Triple<Int, Int, IntArray> {
         val scale = maxDim.toFloat() / max(srcW, srcH).toFloat()
@@ -509,13 +784,9 @@ object DocumentRectifier {
         return Triple(dstW, dstH, out)
     }
 
-    /**
-     * Fast separable morphological closing: dilate (max) then erode (min).
-     */
     private fun morphCloseSeparable(src: FloatArray, w: Int, h: Int, radius: Int): FloatArray {
         val tmp1 = FloatArray(w * h)
         val dilated = FloatArray(w * h)
-        // Horizontal max
         for (y in 0 until h) {
             val row = y * w
             for (x in 0 until w) {
@@ -529,7 +800,6 @@ object DocumentRectifier {
                 tmp1[row + x] = m
             }
         }
-        // Vertical max
         for (y in 0 until h) {
             val y0 = max(0, y - radius)
             val y1 = min(h - 1, y + radius)
@@ -545,7 +815,6 @@ object DocumentRectifier {
 
         val tmp2 = FloatArray(w * h)
         val closed = FloatArray(w * h)
-        // Horizontal min
         for (y in 0 until h) {
             val row = y * w
             for (x in 0 until w) {
@@ -559,7 +828,6 @@ object DocumentRectifier {
                 tmp2[row + x] = m
             }
         }
-        // Vertical min
         for (y in 0 until h) {
             val y0 = max(0, y - radius)
             val y1 = min(h - 1, y + radius)
@@ -628,7 +896,6 @@ object DocumentRectifier {
                 val ly = (luma[yp + xm] + 2f * luma[yp + x] + luma[yp + xp]) - (luma[ym + xm] + 2f * luma[ym + x] + luma[ym + xp])
                 val l2 = (lx * lx + ly * ly) * 1.15f
 
-                // Pick strongest channel gradient (preserves color edges even when luminance matches)
                 var bestGx = lx
                 var bestGy = ly
                 var bestSq = l2
@@ -704,8 +971,6 @@ object DocumentRectifier {
             }
         }
         if (nonZero < 30) return 0f
-        // Keep top ~45% of non-zero NMS edge pixels: Hough accumulation naturally rejects random noise
-        // while allowing subtle low-contrast paper-on-light-desk edges and book spines to form strong lines.
         val target = (nonZero * 0.55f).toInt()
         var acc = 0
         for (bin in 0..255) {
@@ -730,14 +995,12 @@ object DocumentRectifier {
         val acc = FloatArray(ANGLE_BINS * rhoBins)
         val angleWeights = floatArrayOf(0.35f, 0.65f, 0.9f, 1.0f, 0.9f, 0.65f, 0.35f)
 
-        // Oriented Hough voting: each edge pixel votes only near its gradient normal angle
         for (y in 2 until h - 2) {
             val row = y * w
             for (x in 2 until w - 2) {
                 val idx = row + x
                 val m = nms[idx]
                 if (m < edgeThreshold) continue
-                // Sublinear weight so long moderate-contrast paper edges beat tiny high-contrast clutter
                 val weight = sqrt(m.toDouble()).toFloat()
                 var thetaDeg = (atan2(gy[idx].toDouble(), gx[idx].toDouble()) * 180.0 / PI).roundToInt() % 180
                 if (thetaDeg < 0) thetaDeg += 180
@@ -751,12 +1014,10 @@ object DocumentRectifier {
             }
         }
 
-        // Extract top non-maximum-suppressed lines
         val thetaSuppress = 6
-        val rhoSuppress = max(6, (min(w, h) * 0.045).roundToInt())
+        val rhoSuppress = max(5, (min(w, h) * 0.04).roundToInt())
         val rawPeaks = ArrayList<HoughLine>(64)
 
-        // Collect local peaks above minimum vote count
         val minVotes = min(w, h) * 0.16f
         for (t in 0 until ANGLE_BINS) {
             val tOff = t * rhoBins
@@ -785,7 +1046,6 @@ object DocumentRectifier {
             for (kept in lines) {
                 val dTheta = angularDiff180(cand.thetaDeg, kept.thetaDeg)
                 if (dTheta <= thetaSuppress) {
-                    // Check signed rho distance (handle wrap-around near 0/180 where rho flips sign)
                     val sameDir = abs(cand.thetaDeg - kept.thetaDeg) <= thetaSuppress
                     val dRho = if (sameDir) abs(cand.rho - kept.rho) else abs(cand.rho + kept.rho)
                     if (dRho <= rhoSuppress) {
@@ -803,12 +1063,9 @@ object DocumentRectifier {
 
         if (lines.size < 2) return emptyList()
 
-        // Split lines into two orthogonal families:
-        // Family 1: axis-aligned (horizontal ~ 90 deg normal, vertical ~ 0/180 deg normal)
         val result = ArrayList<RawCandidate>(128)
         collectQuadsFromFamilies(lines, baseHorizNormalDeg = 90, w = w, h = h, out = result)
 
-        // If the strongest line is notably rotated (20..70 deg), also try a rotated orthogonal frame
         val strongest = lines.first()
         val distToAxis = min(angularDiff180(strongest.thetaDeg, 0), angularDiff180(strongest.thetaDeg, 90))
         if (distToAxis in 18..45) {
@@ -833,7 +1090,6 @@ object DocumentRectifier {
         val horizLines = lines.filter { angularDiff180(it.thetaDeg, baseHorizNormalDeg) <= maxAngleTol }
         val vertLines = lines.filter { angularDiff180(it.thetaDeg, baseVertNormalDeg) <= maxAngleTol }
 
-        // Evaluate signed position of each line relative to image center along the family normal
         val refHx = COS_LUT[baseHorizNormalDeg]
         val refHy = SIN_LUT[baseHorizNormalDeg]
         val refVx = COS_LUT[baseVertNormalDeg]
@@ -870,12 +1126,11 @@ object DocumentRectifier {
             .take(12)
             .toMutableList()
 
-        // Add image borders as fallback lines for axis-aligned frame (in case 1 edge of document is flush with frame)
         if (baseHorizNormalDeg == 90) {
-            topLines.add(HoughLine(90, 1.0, 0.0, isBorder = true))
-            botLines.add(HoughLine(90, (h - 2).toDouble(), 0.0, isBorder = true))
-            leftLines.add(HoughLine(0, 1.0, 0.0, isBorder = true))
-            rightLines.add(HoughLine(0, (w - 2).toDouble(), 0.0, isBorder = true))
+            topLines.add(HoughLine(90, 0.0, 0.0, isBorder = true))
+            botLines.add(HoughLine(90, (h - 1).toDouble(), 0.0, isBorder = true))
+            leftLines.add(HoughLine(0, 0.0, 0.0, isBorder = true))
+            rightLines.add(HoughLine(0, (w - 1).toDouble(), 0.0, isBorder = true))
         }
 
         val invW = 1f / w
@@ -885,10 +1140,6 @@ object DocumentRectifier {
         for (tlLine in topLines) {
             for (blLine in botLines) {
                 if (tlLine === blLine) continue
-                // Require top and bottom lines to be roughly opposite sides
-                if (tlLine.isBorder && blLine.isBorder) {
-                    // still allowed if left & right are real, checked via borderCount below
-                }
                 for (lLine in leftLines) {
                     for (rLine in rightLines) {
                         if (lLine === rLine) continue
@@ -903,7 +1154,6 @@ object DocumentRectifier {
                         val pBR = intersectLines(blLine, rLine) ?: continue
                         val pBL = intersectLines(blLine, lLine) ?: continue
 
-                        // Bounds check (allow tiny overshoot up to 3% then clamp)
                         val padX = w * 0.03
                         val padY = h * 0.03
                         if (!inBounds(pTL, w, h, padX, padY) ||
@@ -931,17 +1181,12 @@ object DocumentRectifier {
         }
     }
 
-    /**
-     * Strategy B: Foreground bright-paper segmentation + convex hull -> 4-corner polygon.
-     * Excels on white paper against dark/wooden/cluttered desks even with strong tilt.
-     */
     private fun detectCandidatesViaSegmentation(
         paperScore: FloatArray,
         w: Int,
         h: Int
     ): List<DocumentQuad> {
         val n = w * h
-        // Build histogram shifted to [0..255]
         val hist = IntArray(256)
         for (i in 0 until n) {
             val bin = paperScore[i].roundToInt().coerceIn(0, 255)
@@ -954,7 +1199,7 @@ object DocumentRectifier {
 
         for (thresh in thresholds) {
             val mask = BooleanArray(n) { paperScore[it] >= thresh }
-            val hull = largestCentralComponentHull(mask, w, h) ?: continue
+            val hull = largestCentralComponentHull(mask, w, h, maxAreaRatio = 0.992) ?: continue
             if (hull.size < 4) continue
             val quadPx = simplifyConvexHullToQuad(hull) ?: continue
             val q = orderPointsClockwise(
@@ -992,19 +1237,24 @@ object DocumentRectifier {
         return bestT
     }
 
-    private fun largestCentralComponentHull(mask: BooleanArray, w: Int, h: Int): List<Pair<Int, Int>>? {
+    private fun largestCentralComponentHull(
+        mask: BooleanArray,
+        w: Int,
+        h: Int,
+        maxAreaRatio: Double = 0.992
+    ): List<Pair<Int, Int>>? {
         val n = w * h
         val visited = BooleanArray(n)
         val queue = IntArray(n)
         val minArea = (n * 0.14).toInt()
-        val maxArea = (n * 0.94).toInt()
+        val maxArea = (n * maxAreaRatio).toInt()
 
         var bestBoundary: List<Pair<Int, Int>>? = null
         var bestScore = -1.0
 
-        for (startY in 1 until h - 1) {
+        for (startY in 0 until h) {
             val row = startY * w
-            for (startX in 1 until w - 1) {
+            for (startX in 0 until w) {
                 val startIdx = row + startX
                 if (!mask[startIdx] || visited[startIdx]) continue
 
@@ -1027,7 +1277,6 @@ object DocumentRectifier {
                     sumY += y
 
                     var isEdge = false
-                    // 4-connected neighbors
                     if (x > 0) {
                         val ni = idx - 1
                         if (mask[ni]) {
@@ -1103,9 +1352,6 @@ object DocumentRectifier {
             (a.second - o.second).toLong() * (b.first - o.first).toLong()
     }
 
-    /**
-     * Simplifies a convex hull to 4 corners by iteratively removing the vertex that drops the smallest triangle area.
-     */
     private fun simplifyConvexHullToQuad(hull: List<Pair<Int, Int>>): List<Pair<Int, Int>>? {
         if (hull.size < 4) return null
         val poly = hull.toMutableList()
@@ -1136,7 +1382,7 @@ object DocumentRectifier {
     ): Boolean {
         if (!quad.isConvex()) return false
         val areaRatio = quad.area()
-        if (areaRatio < 0.16f || areaRatio > 0.99f) return false
+        if (areaRatio < 0.14f || areaRatio > 0.995f) return false
 
         val pts = listOf(
             quad.topLeft.x * w to quad.topLeft.y * h,
@@ -1152,12 +1398,10 @@ object DocumentRectifier {
             if (sides[i] < minDim * 0.24f) return false
         }
 
-        // Opposite side length ratio check (realistic perspective distortion)
         val horizRatio = min(sides[0], sides[2]) / max(sides[0], sides[2])
         val vertRatio = min(sides[1], sides[3]) / max(sides[1], sides[3])
         if (horizRatio < 0.50f || vertRatio < 0.50f) return false
 
-        // Interior angle check (each corner should be roughly 55°..125°)
         for (i in 0 until 4) {
             val prev = pts[(i + 3) % 4]
             val curr = pts[i]
@@ -1176,9 +1420,12 @@ object DocumentRectifier {
     }
 
     /**
-     * Unified multi-cue scoring function for candidate quadrilaterals.
-     * Balances 4-side directional edge support, full-perimeter coverage, inside/outside paper contrast,
-     * area preference (prefers full page over small inner boxes), and rectangularity.
+     * Upgraded unified multi-cue scorer:
+     * - Signed outward-to-inward polarity (inside must be more paper-like than outside).
+     * - Outside-is-Paper Rejection: heavily penalizes any edge whose exterior band is still white paper
+     *   (eliminates interior text blocks, red header rules, and table borders).
+     * - High-coverage edge-hugging support: only edges truly flush with frame (<= 1.5px) are treated
+     *   as frame borders, with neutral support rather than harsh penalties.
      */
     private fun scoreCandidateQuad(
         quad: DocumentQuad,
@@ -1186,14 +1433,24 @@ object DocumentRectifier {
         gx: FloatArray,
         gy: FloatArray,
         mag: FloatArray,
+        rawGx: FloatArray,
+        rawGy: FloatArray,
+        rawMag: FloatArray,
         rImg: FloatArray,
         gImg: FloatArray,
         bImg: FloatArray,
         lumaImg: FloatArray,
         paperScore: FloatArray,
+        rRawImg: FloatArray,
+        gRawImg: FloatArray,
+        bRawImg: FloatArray,
+        rawPaperScore: FloatArray,
+        borderBand: Int,
+        model: PaperAppearanceModel,
         edgeThreshold: Float,
         w: Int,
-        h: Int
+        h: Int,
+        fromFloodFill: Boolean
     ): Float {
         val ordered = orderQuadClockwise(quad)
         val pts = listOf(
@@ -1207,16 +1464,18 @@ object DocumentRectifier {
 
         val samplesPerSide = 44
         val sideScores = FloatArray(4)
-        val sideCoverages = FloatArray(4)
         var totalContrastBonus = 0f
         var realSideCount = 0
         var effectiveBorderMask = borderEdgeMask
+        var outsidePaperPenaltyAcc = 1f
+
+        val paperLikeMinScore = model.paperScoreP80 - 24f
 
         for (s in 0 until 4) {
             val a = pts[s]
             val b = pts[(s + 1) % 4]
-            val hugsFrame = isEdgeHuggingFrame(a, b, w, h)
-            val isBorder = (((borderEdgeMask ushr s) and 1) != 0) || hugsFrame
+            val flushFrame = isEdgeFlushWithFrame(a, b, w, h)
+            val isBorder = (((borderEdgeMask ushr s) and 1) != 0) || flushFrame
             if (isBorder) effectiveBorderMask = effectiveBorderMask or (1 shl s)
             val dx = b.first - a.first
             val dy = b.second - a.second
@@ -1224,9 +1483,9 @@ object DocumentRectifier {
             if (len < 10f) return 0f
 
             if (isBorder) {
-                // Frame border fallback does not sample frame-edge artifacts; modest fixed support
-                sideScores[s] = 0.22f
-                sideCoverages[s] = 0.25f
+                // Flush frame edge: neutral support so 1..2 flush edges on high-coverage docs are not killed
+                sideScores[s] = 0.72f
+                totalContrastBonus += 0.55f
                 continue
             }
 
@@ -1246,6 +1505,8 @@ object DocumentRectifier {
             val thirdCounts = IntArray(3)
             var contrastSum = 0f
             var contrastSamples = 0
+            var outsidePaperHits = 0
+            var outsidePaperChecks = 0
 
             for (k in 0 until samplesPerSide) {
                 val t = 0.05f + 0.90f * (k.toFloat() / (samplesPerSide - 1))
@@ -1254,18 +1515,21 @@ object DocumentRectifier {
                 val thirdIdx = ((k * 3) / samplesPerSide).coerceIn(0, 2)
                 thirdCounts[thirdIdx]++
 
-                // Search ±2.5px perpendicular to edge for strongest aligned directional gradient
                 var bestAligned = 0f
                 for (off in -2..2) {
                     val sx = (px + nx * off).roundToInt().coerceIn(1, w - 2)
                     val sy = (py + ny * off).roundToInt().coerceIn(1, h - 2)
                     val idx = sy * w + sx
-                    val m = mag[idx]
+                    val nearFrame = sx <= borderBand || sx >= w - 1 - borderBand ||
+                        sy <= borderBand || sy >= h - 1 - borderBand
+                    val m = if (nearFrame) max(mag[idx], rawMag[idx]) else mag[idx]
+                    val useRaw = nearFrame && rawMag[idx] >= mag[idx]
+                    val curGx = if (useRaw) rawGx[idx] else gx[idx]
+                    val curGy = if (useRaw) rawGy[idx] else gy[idx]
                     if (m > 1f) {
-                        val proj = abs(gx[idx] * nx + gy[idx] * ny)
-                        // Require gradient direction to be reasonably aligned with edge normal
+                        val proj = abs(curGx * nx + curGy * ny)
                         val alignment = proj / m
-                        if (alignment > 0.72f) {
+                        if (alignment > 0.70f) {
                             val valScore = proj * alignment
                             if (valScore > bestAligned) bestAligned = valScore
                         }
@@ -1273,33 +1537,75 @@ object DocumentRectifier {
                 }
                 val capped = (bestAligned / (edgeThreshold * 2.0f)).coerceIn(0f, 1.3f)
                 alignedSum += capped
-                if (bestAligned >= edgeThreshold * 0.58f) {
+                if (bestAligned >= edgeThreshold * 0.55f) {
                     hitCount++
                     thirdHits[thirdIdx]++
                 }
 
-                // Compare inside (+5px along inward normal) vs outside (-6px)
-                val ix = (px + nx * 5f).roundToInt()
-                val iy = (py + ny * 5f).roundToInt()
-                val ox = (px - nx * 6f).roundToInt()
-                val oy = (py - ny * 6f).roundToInt()
-                if (ix in 1 until w - 1 && iy in 1 until h - 1 && ox in 1 until w - 1 && oy in 1 until h - 1) {
+                // Adaptive inside (+4px, text-erased) vs outside (-4px clamped, raw near frame so thin dark desk stays dark)
+                val ix = (px + nx * 4f).roundToInt().coerceIn(0, w - 1)
+                val iy = (py + ny * 4f).roundToInt().coerceIn(0, h - 1)
+                val ox = (px - nx * 4f).roundToInt().coerceIn(0, w - 1)
+                val oy = (py - ny * 4f).roundToInt().coerceIn(0, h - 1)
+                if (ox != px.roundToInt() || oy != py.roundToInt()) {
                     val iIdx = iy * w + ix
                     val oIdx = oy * w + ox
-                    val colorDiff = abs(rImg[iIdx] - rImg[oIdx]) +
-                        abs(gImg[iIdx] - gImg[oIdx]) +
-                        abs(bImg[iIdx] - bImg[oIdx])
-                    val paperBoost = (paperScore[iIdx] - paperScore[oIdx]).coerceIn(-25f, 65f)
-                    val localContrast = (colorDiff / 140f).coerceIn(0f, 1f) * 0.55f +
-                        ((paperBoost + 15f) / 80f).coerceIn(0f, 1f) * 0.45f
-                    contrastSum += localContrast
+                    val outNearFrame = ox <= borderBand || ox >= w - 1 - borderBand ||
+                        oy <= borderBand || oy >= h - 1 - borderBand
+                    val outPaper = if (outNearFrame) rawPaperScore[oIdx] else paperScore[oIdx]
+                    val outR = if (outNearFrame) rRawImg[oIdx] else rImg[oIdx]
+                    val outG = if (outNearFrame) gRawImg[oIdx] else gImg[oIdx]
+                    val outB = if (outNearFrame) bRawImg[oIdx] else bImg[oIdx]
+                    val signedPaperDiff = paperScore[iIdx] - outPaper
+                    val colorDiff = abs(rImg[iIdx] - outR) +
+                        abs(gImg[iIdx] - outG) +
+                        abs(bImg[iIdx] - outB)
+                    // Signed polarity: reward inside > outside; penalize outside brighter than inside
+                    val polarityScore = if (signedPaperDiff >= 8f) {
+                        ((signedPaperDiff / 70f).coerceIn(0f, 1f) * 0.65f + (colorDiff / 160f).coerceIn(0f, 1f) * 0.35f)
+                    } else if (signedPaperDiff > -8f) {
+                        (colorDiff / 220f).coerceIn(0f, 0.35f)
+                    } else {
+                        0f
+                    }
+                    contrastSum += polarityScore
                     contrastSamples++
+                }
+
+                // Outside-is-Paper Rejection: probe 4px, 9px, 15px outside the edge
+                // Uses rawPaperScore near image frame (preserves thin dark desk) and closed paperScore inside (catches text-filled white paper)
+                for (dist in intArrayOf(4, 9, 15)) {
+                    val ex = (px - nx * dist).roundToInt()
+                    val ey = (py - ny * dist).roundToInt()
+                    if (ex in 0 until w && ey in 0 until h) {
+                        outsidePaperChecks++
+                        val eIdx = ey * w + ex
+                        val eNearFrame = ex <= borderBand || ex >= w - 1 - borderBand ||
+                            ey <= borderBand || ey >= h - 1 - borderBand
+                        val ePaper = if (eNearFrame) rawPaperScore[eIdx] else paperScore[eIdx]
+                        val eR = if (eNearFrame) rRawImg[eIdx] else rImg[eIdx]
+                        val eG = if (eNearFrame) gRawImg[eIdx] else gImg[eIdx]
+                        val eB = if (eNearFrame) bRawImg[eIdx] else bImg[eIdx]
+                        val cDist = abs(eR - model.paperR) +
+                            abs(eG - model.paperG) +
+                            abs(eB - model.paperB)
+                        if (ePaper >= paperLikeMinScore && cDist < 60f) {
+                            outsidePaperHits++
+                        }
+                    }
+                }
+            }
+
+            // If > 45% of exterior band is still white paper, this edge is an interior text/header/table line!
+            if (outsidePaperChecks >= 10) {
+                val outPaperRatio = outsidePaperHits.toFloat() / outsidePaperChecks
+                if (outPaperRatio > 0.45f) {
+                    outsidePaperPenaltyAcc *= (1f - (outPaperRatio - 0.35f) * 1.35f).coerceIn(0.12f, 1f)
                 }
             }
 
             val meanStrength = alignedSum / samplesPerSide
             val coverage = hitCount.toFloat() / samplesPerSide
-            // 3-segment continuity check: genuine paper edge must span start, middle, AND end thirds
             val t0 = thirdHits[0].toFloat() / max(1, thirdCounts[0])
             val t1 = thirdHits[1].toFloat() / max(1, thirdCounts[1])
             val t2 = thirdHits[2].toFloat() / max(1, thirdCounts[2])
@@ -1307,26 +1613,21 @@ object DocumentRectifier {
             val balancedCov = minThird * 0.50f + t1 * 0.20f + coverage * 0.30f
             val rawSide = meanStrength * 0.38f + balancedCov * 0.62f
             sideScores[s] = rawSide
-            sideCoverages[s] = coverage
             realSideCount++
             if (contrastSamples > 0) {
                 totalContrastBonus += contrastSum / contrastSamples
             }
         }
 
-        // Require at least 2 real (non-border) edges and meaningful support on the weakest side
         if (realSideCount < 2) return 0f
         val minSide = sideScores.minOrNull() ?: 0f
         if (minSide < 0.14f) return 0f
 
         val avgSide = sideScores.average().toFloat()
-        // Geometric mean emphasizes that ALL 4 sides should be well-supported
         val geoMean = (sideScores[0] * sideScores[1] * sideScores[2] * sideScores[3]).toDouble().pow(0.25).toFloat()
         val edgeScore = avgSide * 0.45f + geoMean * 0.40f + minSide * 0.15f
-
         val contrastScore = (totalContrastBonus / 4f).coerceIn(0f, 1f)
 
-        // Interior angle regularity
         var angleDevSum = 0.0
         for (i in 0 until 4) {
             val prev = pts[(i + 3) % 4]
@@ -1342,36 +1643,33 @@ object DocumentRectifier {
             angleDevSum += abs(angleDeg - 90.0)
         }
         val avgAngleDev = (angleDevSum / 4.0).toFloat()
-        val angleFactor = (1f - (avgAngleDev / 60f) * 0.28f).coerceIn(0.68f, 1.05f)
+        val angleFactor = (1f - (avgAngleDev / 60f) * 0.25f).coerceIn(0.70f, 1.05f)
 
-        // Area prior: prefers full page over tiny inner boxes without rewarding desk clutter
         val area = ordered.area()
-        val areaFactor = area.toDouble().pow(0.28).toFloat().coerceIn(0.55f, 1.0f)
+        val areaFactor = area.toDouble().pow(0.26).toFloat().coerceIn(0.55f, 1.02f)
 
-        // Interior brightness bonus (paper pages tend to be brighter than desk clutter)
         val interiorPaperBonus = sampleInteriorPaperQuality(ordered, lumaImg, paperScore, w, h)
 
-        // Penalize quads that use image borders when real edges exist
         val borderCount = Integer.bitCount(effectiveBorderMask)
         val borderPenalty = when (borderCount) {
             0 -> 1.0f
-            1 -> 0.72f
-            2 -> 0.48f
-            else -> 0.25f
+            1 -> 0.94f
+            2 -> 0.86f
+            else -> 0.40f
         }
 
-        val combined = (edgeScore * 0.64f + contrastScore * 0.24f + interiorPaperBonus * 0.12f) *
-            areaFactor * angleFactor * borderPenalty
-        return combined
+        val floodBonus = if (fromFloodFill) 1.06f else 1.0f
+
+        return (edgeScore * 0.56f + contrastScore * 0.32f + interiorPaperBonus * 0.12f) *
+            areaFactor * angleFactor * borderPenalty * outsidePaperPenaltyAcc * floodBonus
     }
 
-    private fun isEdgeHuggingFrame(a: Pair<Float, Float>, b: Pair<Float, Float>, w: Int, h: Int): Boolean {
-        val marginX = w * 0.018f
-        val marginY = h * 0.018f
-        val nearLeft = a.first <= marginX && b.first <= marginX
-        val nearRight = a.first >= w - marginX && b.first >= w - marginX
-        val nearTop = a.second <= marginY && b.second <= marginY
-        val nearBottom = a.second >= h - marginY && b.second >= h - marginY
+    private fun isEdgeFlushWithFrame(a: Pair<Float, Float>, b: Pair<Float, Float>, w: Int, h: Int): Boolean {
+        val margin = 1.6f
+        val nearLeft = a.first <= margin && b.first <= margin
+        val nearRight = a.first >= w - 1 - margin && b.first >= w - 1 - margin
+        val nearTop = a.second <= margin && b.second <= margin
+        val nearBottom = a.second >= h - 1 - margin && b.second >= h - 1 - margin
         return nearLeft || nearRight || nearTop || nearBottom
     }
 
@@ -1382,7 +1680,6 @@ object DocumentRectifier {
         w: Int,
         h: Int
     ): Float {
-        // Sample a 5x5 bilinear grid inside the quad
         var sumPaper = 0f
         var sumLuma = 0f
         var count = 0
@@ -1410,7 +1707,7 @@ object DocumentRectifier {
 
     private fun intersectLines(l1: HoughLine, l2: HoughLine): Pair<Double, Double>? {
         val det = l1.cosT * l2.sinT - l2.cosT * l1.sinT
-        if (abs(det) < 0.25) return null // reject nearly parallel lines (< ~14 deg)
+        if (abs(det) < 0.25) return null
         val x = (l2.sinT * l1.rho - l1.sinT * l2.rho) / det
         val y = (-l2.cosT * l1.rho + l1.cosT * l2.rho) / det
         return x to y
