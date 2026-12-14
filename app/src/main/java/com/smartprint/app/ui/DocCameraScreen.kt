@@ -59,8 +59,11 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.smartprint.app.scanner.DiscoveredDocCamera
 import com.smartprint.app.scanner.UvcDescriptorParser
 import com.smartprint.app.ui.theme.BrandGreen
@@ -88,6 +91,7 @@ fun DocCameraScreen(
     val en = uiState.isEnglish
     var autoTimerEnabled by remember { mutableStateOf(false) }
     var countdownSec by remember { mutableIntStateOf(3) }
+    var showDiagnostics by remember { mutableStateOf(false) }
 
     BackHandler {
         autoTimerEnabled = false
@@ -157,7 +161,8 @@ fun DocCameraScreen(
                 else -> {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.padding(horizontal = 24.dp)
                     ) {
                         CircularProgressIndicator(color = Color(0xFF60A5FA))
                         Text(
@@ -165,6 +170,22 @@ fun DocCameraScreen(
                             color = Color(0xFFCBD5E1),
                             style = MaterialTheme.typography.bodySmall
                         )
+                        val diag = uiState.docCameraDiagnostics
+                        if (!diag.isNullOrBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = Color.White.copy(alpha = 0.08f)
+                            ) {
+                                Text(
+                                    text = diag,
+                                    color = Color(0xFF94A3B8),
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -208,6 +229,25 @@ fun DocCameraScreen(
                     )
                 }
             }
+
+            val liveDiag = uiState.docCameraDiagnostics
+            if (bmp != null && err == null && !liveDiag.isNullOrBlank() && (showDiagnostics || healthWarning != null)) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = Color.Black.copy(alpha = 0.72f),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                ) {
+                    Text(
+                        text = liveDiag,
+                        color = Color(0xFFCBD5E1),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
+            }
         }
 
         // Top Bar: Device Name, FPS, Resolution Picker
@@ -235,8 +275,9 @@ fun DocCameraScreen(
                     )
                     Text(
                         text = "${uiState.docCameraActiveFrame?.label ?: "-"} · ${uiState.docCameraFps} FPS",
-                        color = Color(0xFF94A3B8),
-                        style = MaterialTheme.typography.labelSmall
+                        color = if (showDiagnostics) Color(0xFF38BDF8) else Color(0xFF94A3B8),
+                        style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.clickable { showDiagnostics = !showDiagnostics }
                     )
                 }
                 IconButton(onClick = onRotate) {

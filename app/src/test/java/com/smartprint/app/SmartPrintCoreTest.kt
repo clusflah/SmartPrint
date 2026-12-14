@@ -20,6 +20,7 @@ import com.smartprint.app.protocol.ipp.IppClient
 import com.smartprint.app.protocol.ipp.IppCodec
 import com.smartprint.app.scanner.DocumentRectifier
 import com.smartprint.app.scanner.EsclScannerClient
+import com.smartprint.app.scanner.UvcBulkFrameAssembler
 import com.smartprint.app.scanner.UvcCameraEngine
 import com.smartprint.app.scanner.UvcDescriptorParser
 import com.smartprint.app.model.DocumentQuad
@@ -442,6 +443,86 @@ class SmartPrintCoreTest {
         val fallbackAlt = cfg.pickAltForPayload(0)
         assertNotNull(fallbackAlt)
         assertEquals(2048, fallbackAlt!!.maxPacketSize)
+    }
+
+    @Test
+    fun `UvcBulkFrameAssembler reassembles multi-chunk 16KB payload with deferred EOF without corrupting continuation`() {
+        // Build a 40KB valid MJPEG payload (with DHT already present)
+        val totalJpegLen = 40 * 1024
+        val jpeg = ByteArray(totalJpegLen) { 0x33 }.apply {
+            this[0] = 0xFF.toByte(); this[1] = 0xD8.toByte()
+            this[2] = 0xFF.toByte(); this[3] = 0xC4.toByte(); this[4] = 0x00; this[5] = 0x04; this[6] = 0x00; this[7] = 0x00
+            this[totalJpegLen - 2] = 0xFF.toByte(); this[totalJpegLen - 1] = 0xD9.toByte()
+        }
+
+        // Prepend a 12-byte UVC Bulk header with EOH=1, EOF=1 (0x82), FID=0 on the WHOLE single payload transfer
+        val transfer = ByteArray(12 + jpeg.size)
+        transfer[0] = 12.toByte()
+        transfer[1] = 0x82.toByte() // EOH=1, EOF=1, FID=0
+        System.arraycopy(jpeg, 0, transfer, 12, jpeg.size)
+
+        // Deliberately plant decoy UVC header bytes (hdrLen=12, flags=0xC3 => EOH+ERR+EOF+FID=1) at 16KB chunk boundary!
+        transfer[16384] = 0x0C
+        transfer[16385] = 0xC3.toByte()
+        jpeg[16384 - 12] = 0x0C
+        jpeg[16385 - 12] = 0xC3.toByte()
+
+        val received = mutableListOf<ByteArray>()
+        val assembler = UvcBulkFrameAssembler(
+            maxPayloadTransferSize = 262144,
+            endpointMaxPacketSize = 512,
+            readBufferSize = 16384
+        ) { received.add(it) }
+
+        // Feed in 16KB chunks (16384, 16384, remaining 8204 short chunk)
+        var offset = 0
+        while (offset < transfer.size) {
+            val len = minOf(16384, transfer.size - offset)
+            val chunk = transfer.copyOfRange(offset, offset + len)
+            assembler.feedChunk(chunk, len)
+            offset += len
+        }
+
+        assertEquals(1, received.size)
+        assertEquals(jpeg.size, received.first().size)
+        assertTrue(jpeg.contentEquals(received.first()))
+    }
+
+    @Test
+    fun `UvcBulkFrameAssembler handles missing EOF via EOI boundary and raw Sonix JPEG stream`() {
+        val jpeg = ByteArray(20 * 1024) { 0x44 }.apply {
+            this[0] = 0xFF.toByte(); this[1] = 0xD8.toByte()
+            this[2] = 0xFF.toByte(); this[3] = 0xC4.toByte(); this[4] = 0x00; this[5] = 0x02
+            this[size - 2] = 0xFF.toByte(); this[size - 1] = 0xD9.toByte()
+        }
+
+        val received = mutableListOf<ByteArray>()
+        val assembler = UvcBulkFrameAssembler(
+            maxPayloadTransferSize = 20 * 1024,
+            endpointMaxPacketSize = 512,
+            readBufferSize = 16384
+        ) { received.add(it) }
+
+        // Feed raw JPEG without UVC header in 2 chunks (16384 + 4096)
+        assembler.feedChunk(jpeg.copyOfRange(0, 16384), 16384)
+        assembler.feedChunk(jpeg.copyOfRange(16384, jpeg.size), jpeg.size - 16384)
+
+        assertEquals(1, received.size)
+        assertTrue(jpeg.contentEquals(received.first()))
+    }
+
+    @Test
+    fun `UvcCameraEngine trimCompleteJpegOrNull tolerates non-zero vendor tail bytes`() {
+        val withVendorTail = ByteArray(512) { 0x22 }.apply {
+            this[0] = 0xFF.toByte(); this[1] = 0xD8.toByte()
+            this[480] = 0xFF.toByte(); this[481] = 0xD9.toByte()
+            for (i in 482 until size) this[i] = 0xAB.toByte()
+        }
+        val trimmed = UvcCameraEngine.trimCompleteJpegOrNull(withVendorTail)
+        assertNotNull(trimmed)
+        assertEquals(482, trimmed!!.size)
+        assertEquals(0xFF.toByte(), trimmed[480])
+        assertEquals(0xD9.toByte(), trimmed[481])
     }
 
     @Test

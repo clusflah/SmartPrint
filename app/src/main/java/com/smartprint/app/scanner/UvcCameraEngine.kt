@@ -43,6 +43,9 @@ object UvcNativeBridge {
 
         @Suppress("unused")
         fun onStreamHealth(completeFrames: Int, incompleteFrames: Int, droppedPackets: Int) {}
+
+        @Suppress("unused")
+        fun onStreamDiagnostics(diagLine: String) {}
     }
 
     external fun nativeSetInterface(fd: Int, interfaceNumber: Int, altSetting: Int): Int
@@ -60,10 +63,173 @@ object UvcNativeBridge {
 }
 
 /**
+ * Pure-Kotlin UVC 1.1/1.5 Bulk MJPEG frame assembler (Section 2.4.3.2 compliant).
+ * Properly distinguishes the first chunk of a Bulk Payload Transfer (carries 2..12B UVC header)
+ * from subsequent 16 KB continuation chunks (pure JPEG payload, NO UVC header), defers EOF
+ * flush until the active Bulk Payload Transfer actually ends (short packet, ZLP, or reaching
+ * dwMaxPayloadTransferSize), and supports non-standard Sonix firmware that omits EOF or streams
+ * raw FF D8..FF D9 frames.
+ */
+internal class UvcBulkFrameAssembler(
+    private val maxPayloadTransferSize: Int,
+    private val endpointMaxPacketSize: Int,
+    private val readBufferSize: Int,
+    private val maxFrameBytes: Int = 6 * 1024 * 1024,
+    private val onCompleteFrame: (ByteArray) -> Unit
+) {
+    private val frameBaos = ByteArrayOutputStream(256 * 1024)
+    private var inPayloadTransfer = false
+    private var payloadBytesReceived = 0
+    private var pendingEof = false
+    private var lastFid = -1
+    private var frameError = false
+
+    var allowMissingEoiFallback: Boolean = false
+    var completeFrames: Int = 0
+        private set
+    var totalCompleteEver: Int = 0
+        private set
+    var incompleteFrames: Int = 0
+        private set
+    var errPackets: Int = 0
+        private set
+    var lastRawBytes: Int = 0
+        private set
+
+    fun resetWindowCounters() {
+        completeFrames = 0
+        incompleteFrames = 0
+        errPackets = 0
+    }
+
+    fun feedChunk(buf: ByteArray, length: Int) {
+        if (length < 0) return
+        if (length == 0) {
+            // ZLP terminates the current Bulk Payload Transfer
+            finishPayloadTransfer()
+            return
+        }
+
+        var dataOffset = 0
+
+        if (!inPayloadTransfer) {
+            val isRawJpegStart = length >= 2 && buf[0] == 0xFF.toByte() && buf[1] == 0xD8.toByte()
+            val hdrLen = buf[0].toInt() and 0xFF
+            val flags = if (length >= 2) buf[1].toInt() and 0xFF else 0
+            val looksLikeUvcHeader = !isRawJpegStart &&
+                hdrLen in 2..12 &&
+                hdrLen <= length &&
+                (flags and 0x80) != 0
+
+            pendingEof = false
+            if (looksLikeUvcHeader) {
+                val fid = flags and 0x01
+                pendingEof = (flags and 0x02) != 0
+                val err = (flags and 0x40) != 0
+
+                if (lastFid != -1 && fid != lastFid) {
+                    flushCurrentFrame(allowFallback = allowMissingEoiFallback)
+                    frameBaos.reset()
+                    frameError = false
+                }
+                lastFid = fid
+
+                if (err) {
+                    errPackets++
+                    frameError = true
+                }
+                dataOffset = hdrLen
+            } else if (isRawJpegStart && frameBaos.size() > 0) {
+                flushCurrentFrame(allowFallback = allowMissingEoiFallback)
+                frameBaos.reset()
+                frameError = false
+            }
+
+            inPayloadTransfer = true
+            payloadBytesReceived = length
+        } else {
+            // Continuation chunk of the same Bulk Payload Transfer: pure JPEG payload, NO UVC header
+            payloadBytesReceived += length
+        }
+
+        val payloadLen = length - dataOffset
+        if (!frameError && payloadLen > 0) {
+            if (frameBaos.size() + payloadLen <= maxFrameBytes) {
+                frameBaos.write(buf, dataOffset, payloadLen)
+            } else {
+                frameError = true
+            }
+        }
+
+        // Determine whether this Bulk Payload Transfer has ended
+        val reachedMaxPayload = maxPayloadTransferSize > 0 && payloadBytesReceived >= maxPayloadTransferSize
+        val isShortTransfer = length < readBufferSize ||
+            (endpointMaxPacketSize > 0 && (length % endpointMaxPacketSize) != 0)
+        if (reachedMaxPayload || isShortTransfer) {
+            finishPayloadTransfer()
+        }
+    }
+
+    private fun finishPayloadTransfer() {
+        val hadEof = pendingEof
+        inPayloadTransfer = false
+        payloadBytesReceived = 0
+        pendingEof = false
+
+        if (hadEof) {
+            flushCurrentFrame(allowFallback = allowMissingEoiFallback)
+            frameBaos.reset()
+            frameError = false
+        } else if (!frameError && frameBaos.size() >= 256) {
+            // Fallback for Sonix Bulk firmware that omits EOF bit: check if accumulated frame ends with FF D9
+            val raw = frameBaos.toByteArray()
+            val trimmed = UvcCameraEngine.trimCompleteJpegOrNull(raw)
+            if (trimmed != null) {
+                lastRawBytes = raw.size
+                completeFrames++
+                totalCompleteEver++
+                onCompleteFrame(UvcCameraEngine.injectMjpegDhtIfNeeded(trimmed))
+                frameBaos.reset()
+                frameError = false
+            }
+        }
+    }
+
+    private fun flushCurrentFrame(allowFallback: Boolean) {
+        if (frameBaos.size() >= 64) {
+            lastRawBytes = frameBaos.size()
+        }
+        if (frameError || frameBaos.size() < 256) {
+            if (frameBaos.size() >= 64) incompleteFrames++
+            return
+        }
+        val raw = frameBaos.toByteArray()
+        val trimmed = UvcCameraEngine.trimCompleteJpegOrNull(raw)
+        if (trimmed != null) {
+            completeFrames++
+            totalCompleteEver++
+            onCompleteFrame(UvcCameraEngine.injectMjpegDhtIfNeeded(trimmed))
+        } else if (allowFallback && raw.size >= 10240 && raw[0] == 0xFF.toByte() && raw[1] == 0xD8.toByte()) {
+            val patched = raw + byteArrayOf(0xFF.toByte(), 0xD9.toByte())
+            completeFrames++
+            totalCompleteEver++
+            onCompleteFrame(UvcCameraEngine.injectMjpegDhtIfNeeded(patched))
+        } else {
+            incompleteFrames++
+        }
+    }
+}
+
+/**
  * Direct USB UVC Document Camera (高拍仪) streaming engine.
  * Supports UVC 1.1/1.5 Probe/Commit negotiation and both Isochronous (JNI usbdevfs) & Bulk MJPEG streams.
  */
 class UvcCameraEngine(private val usbManager: UsbManager) {
+
+    private data class ProbeCommitResult(
+        val maxVideoFrameSize: Int,
+        val maxPayloadTransferSize: Int
+    )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val streamMutex = Mutex()
@@ -105,7 +271,8 @@ class UvcCameraEngine(private val usbManager: UsbManager) {
         desiredFrame: UvcDescriptorParser.UvcFrameOption?,
         onFrame: (ByteArray) -> Unit,
         onError: (String) -> Unit,
-        onHealthWarning: (String?) -> Unit = {}
+        onHealthWarning: (String?) -> Unit = {},
+        onDiagnostics: (String) -> Unit = {}
     ) {
         val prevJob: Job?
         synchronized(jobLock) {
@@ -148,24 +315,41 @@ class UvcCameraEngine(private val usbManager: UsbManager) {
                         localVsIntf = vsIntf
 
                         // Negotiate VS_PROBE_CONTROL & VS_COMMIT_CONTROL (UVC 1.1 / 1.5 fallback)
-                        val maxPayload = negotiateProbeCommit(conn, config.streamingInterfaceNumber, frame)
+                        val negotiated = negotiateProbeCommit(conn, config.streamingInterfaceNumber, frame)
+                        val maxPayload = negotiated.maxPayloadTransferSize
                         if (maxPayload <= 0) {
                             Log.w(TAG, "Negotiated maxPayloadTransferSize=$maxPayload; selecting balanced alt setting")
                         }
                         val alt = config.pickAltForPayload(maxPayload)
                             ?: throw IOException("未找到可用的高拍仪视频传输端点")
 
+                        val modeStr = if (alt.isBulk) "BULK" else "ISO"
+                        onDiagnostics(
+                            "$modeStr alt=${alt.altSetting} ep=0x${alt.endpointAddress.toString(16)} " +
+                                "maxPkt=${alt.maxPacketSize} payload=$maxPayload | starting..."
+                        )
+
                         val allAltsLog = config.streamingAlts.joinToString {
                             "alt=${it.altSetting}(${if (it.isBulk) "BULK" else "ISO"}:${it.maxPacketSize})"
                         }
                         Log.i(
                             TAG,
-                            "UVC negotiated ${frame.label}: maxPayload=$maxPayload -> selected alt=${alt.altSetting} " +
-                                "(${if (alt.isBulk) "BULK" else "ISO"} ep=0x${alt.endpointAddress.toString(16)} maxPkt=${alt.maxPacketSize}), candidates=[$allAltsLog]"
+                            "UVC negotiated ${frame.label}: maxFrame=${negotiated.maxVideoFrameSize} " +
+                                "maxPayload=$maxPayload -> selected alt=${alt.altSetting} " +
+                                "($modeStr ep=0x${alt.endpointAddress.toString(16)} maxPkt=${alt.maxPacketSize}), candidates=[$allAltsLog]"
                         )
 
                         if (alt.isBulk) {
-                            runBulkLoop(conn, device, alt, isStillActive = { isActive }, onFrame = onFrame)
+                            runBulkLoop(
+                                conn = conn,
+                                device = device,
+                                alt = alt,
+                                maxPayloadTransferSize = maxPayload,
+                                isStillActive = { isActive },
+                                onFrame = onFrame,
+                                onHealthWarning = onHealthWarning,
+                                onDiagnostics = onDiagnostics
+                            )
                         } else {
                             if (!UvcNativeBridge.isAvailable) {
                                 throw IOException("原生 UVC 引擎未能加载")
@@ -192,6 +376,10 @@ class UvcCameraEngine(private val usbManager: UsbManager) {
                                         } else if (completeFrames > 0) {
                                             onHealthWarning(null)
                                         }
+                                    }
+
+                                    override fun onStreamDiagnostics(diagLine: String) {
+                                        onDiagnostics(diagLine)
                                     }
                                 }
                             )
@@ -231,30 +419,24 @@ class UvcCameraEngine(private val usbManager: UsbManager) {
 
     /**
      * Standard UVC 1.1/1.5 VS_PROBE_CONTROL (SET_CUR -> GET_CUR) + VS_COMMIT_CONTROL (SET_CUR).
-     * Returns negotiated dwMaxPayloadTransferSize.
+     * Returns negotiated dwMaxVideoFrameSize & dwMaxPayloadTransferSize.
      */
     private fun negotiateProbeCommit(
         conn: UsbDeviceConnection,
         streamingIntf: Int,
         frame: UvcDescriptorParser.UvcFrameOption
-    ): Int {
+    ): ProbeCommitResult {
         val probe = ByteArray(26)
-        // bmHint = 0x0001 (dwFrameInterval)
         probe[0] = 0x01
         probe[1] = 0x00
-        // bFormatIndex, bFrameIndex
         probe[2] = frame.formatIndex.toByte()
         probe[3] = frame.frameIndex.toByte()
-        // dwFrameInterval (LE32)
         val interval = frame.defaultFrameInterval
         probe[4] = (interval and 0xFF).toByte()
         probe[5] = ((interval ushr 8) and 0xFF).toByte()
         probe[6] = ((interval ushr 16) and 0xFF).toByte()
         probe[7] = ((interval ushr 24) and 0xFF).toByte()
 
-        // bmRequestType: Host->Device Class Interface = 0x21, Device->Host Class Interface = 0xA1
-        // bRequest: SET_CUR = 0x01, GET_CUR = 0x81
-        // wValue: VS_PROBE_CONTROL = 0x0100, VS_COMMIT_CONTROL = 0x0200
         val setProbe11 = conn.controlTransfer(0x21, 0x01, 0x0100, streamingIntf, probe, probe.size, 2000)
 
         val negotiated = ByteArray(26)
@@ -265,7 +447,6 @@ class UvcCameraEngine(private val usbManager: UsbManager) {
         var finalBuf = commitBuf
 
         if (commitRes < 0 || setProbe11 < 0) {
-            // Try 34-byte UVC 1.5 structure as fallback
             val probe15 = ByteArray(34).also { commitBuf.copyInto(it) }
             val set15 = conn.controlTransfer(0x21, 0x01, 0x0100, streamingIntf, probe15, probe15.size, 2000)
             val got15 = conn.controlTransfer(0xA1, 0x81, 0x0100, streamingIntf, probe15, probe15.size, 2000)
@@ -276,21 +457,27 @@ class UvcCameraEngine(private val usbManager: UsbManager) {
             }
         }
 
-        // dwMaxPayloadTransferSize is at offset 22..25 (LE32)
+        val maxVideoFrame = (finalBuf[18].toInt() and 0xFF) or
+            ((finalBuf[19].toInt() and 0xFF) shl 8) or
+            ((finalBuf[20].toInt() and 0xFF) shl 16) or
+            ((finalBuf[21].toInt() and 0xFF) shl 24)
         val maxPayload = (finalBuf[22].toInt() and 0xFF) or
             ((finalBuf[23].toInt() and 0xFF) shl 8) or
             ((finalBuf[24].toInt() and 0xFF) shl 16) or
             ((finalBuf[25].toInt() and 0xFF) shl 24)
-        Log.i(TAG, "negotiateProbeCommit: set11=$setProbe11 got11=$got11 commit11=$commitRes maxPayload=$maxPayload")
-        return maxPayload
+        Log.i(TAG, "negotiateProbeCommit: set11=$setProbe11 got11=$got11 commit11=$commitRes maxFrame=$maxVideoFrame maxPayload=$maxPayload")
+        return ProbeCommitResult(maxVideoFrame, maxPayload)
     }
 
     private fun runBulkLoop(
         conn: UsbDeviceConnection,
         device: UsbDevice,
         alt: UvcDescriptorParser.UvcStreamingAlt,
+        maxPayloadTransferSize: Int,
         isStillActive: () -> Boolean,
-        onFrame: (ByteArray) -> Unit
+        onFrame: (ByteArray) -> Unit,
+        onHealthWarning: (String?) -> Unit,
+        onDiagnostics: (String) -> Unit
     ) {
         val intf = findUsbInterface(device, alt.interfaceNumber, alt.altSetting)
             ?: findUsbInterface(device, alt.interfaceNumber, -1)
@@ -305,56 +492,64 @@ class UvcCameraEngine(private val usbManager: UsbManager) {
         }
         val ep = bulkIn ?: throw IOException("未找到匹配的高拍仪 Bulk IN 端点")
 
-        val readBuf = ByteArray(16 * 1024)
-        val frameBaos = ByteArrayOutputStream(256 * 1024)
-        var lastFid = -1
-        var frameError = false
-        val maxFrameBytes = 6 * 1024 * 1024
-
-        fun tryEmitBulkFrame() {
-            if (frameError || frameBaos.size() < 256) return
-            val raw = frameBaos.toByteArray()
-            val trimmed = trimCompleteJpegOrNull(raw) ?: return
-            val jpeg = injectMjpegDhtIfNeeded(trimmed)
+        // Align read buffer to 16 KB (Android UsbDeviceConnection.bulkTransfer reliable chunk limit)
+        val readBufSize = 16 * 1024
+        val readBuf = ByteArray(readBufSize)
+        val assembler = UvcBulkFrameAssembler(
+            maxPayloadTransferSize = maxPayloadTransferSize,
+            endpointMaxPacketSize = ep.maxPacketSize,
+            readBufferSize = readBufSize
+        ) { jpeg ->
             latestJpegRef.set(jpeg)
             onFrame(jpeg)
         }
 
+        var rxChunks = 0
+        var timeouts = 0
+        val streamStartMs = System.currentTimeMillis()
+        var lastStatMs = streamStartMs
+
         while (isStillActive()) {
             val n = conn.bulkTransfer(ep, readBuf, readBuf.size, 1000)
-            if (n <= 2) continue
-            val hdrLen = readBuf[0].toInt() and 0xFF
-            val flags = readBuf[1].toInt() and 0xFF
-            if (hdrLen in 2..n) {
-                val fid = flags and 0x01
-                val eof = (flags and 0x02) != 0
-                val err = (flags and 0x40) != 0
+            if (n < 0) {
+                timeouts++
+            } else {
+                rxChunks++
+                assembler.feedChunk(readBuf, n)
+            }
 
-                if (lastFid != -1 && fid != lastFid) {
-                    tryEmitBulkFrame()
-                    frameBaos.reset()
-                    frameError = false
-                }
-                lastFid = fid
-
-                if (err) {
-                    frameError = true
-                    continue
-                }
-                val payloadLen = n - hdrLen
-                if (!frameError && payloadLen > 0) {
-                    if (frameBaos.size() + payloadLen <= maxFrameBytes) {
-                        frameBaos.write(readBuf, hdrLen, payloadLen)
-                    } else {
-                        frameError = true
-                    }
+            val now = System.currentTimeMillis()
+            if (now - lastStatMs >= 1800L) {
+                if (!assembler.allowMissingEoiFallback &&
+                    now - streamStartMs >= 2000L &&
+                    assembler.totalCompleteEver == 0 &&
+                    assembler.incompleteFrames > 0
+                ) {
+                    assembler.allowMissingEoiFallback = true
+                    Log.w(TAG, "Enabling Bulk missing-EOI fallback after 2s with 0 complete frames")
                 }
 
-                if (eof) {
-                    tryEmitBulkFrame()
-                    frameBaos.reset()
-                    frameError = false
+                val ok = assembler.completeFrames
+                val inc = assembler.incompleteFrames
+                val err = assembler.errPackets
+                val lastB = assembler.lastRawBytes
+                val fbStr = if (assembler.allowMissingEoiFallback) " fb=1" else ""
+                val diag = "BULK alt=${alt.altSetting} ep=0x${alt.endpointAddress.toString(16)} " +
+                    "maxPkt=${ep.maxPacketSize} payload=$maxPayloadTransferSize | " +
+                    "pkts=$rxChunks ok=$ok inc=$inc err=$err to=$timeouts last=${lastB}B$fbStr"
+                Log.i(TAG, "UVC diag: $diag")
+                onDiagnostics(diag)
+
+                if (ok == 0 && (inc > 0 || err > 0 || timeouts > 0)) {
+                    onHealthWarning("高拍仪 Bulk 流异常 (残帧=$inc, 超时=$timeouts)，建议切换分辨率或检查 OTG 连接")
+                } else if (ok > 0) {
+                    onHealthWarning(null)
                 }
+
+                rxChunks = 0
+                timeouts = 0
+                assembler.resetWindowCounters()
+                lastStatMs = now
             }
         }
     }
@@ -381,9 +576,6 @@ class UvcCameraEngine(private val usbManager: UsbManager) {
                 if (raw[pos] == 0xD9.toByte() && raw[pos - 1] == 0xFF.toByte()) {
                     val end = pos + 1
                     return if (end == raw.size) raw else raw.copyOf(end)
-                }
-                if (raw[pos] != 0x00.toByte() && raw[pos] != 0xFF.toByte()) {
-                    return null
                 }
                 pos--
             }

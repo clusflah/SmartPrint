@@ -4,6 +4,7 @@
 #include <sys/ioctl.h>
 #include <poll.h>
 #include <errno.h>
+#include <cstdio>
 #include <cstring>
 #include <cstdint>
 #include <cstdlib>
@@ -55,8 +56,7 @@ static const uint8_t kMjpegDht[] = {
     0xF9, 0xFA
 };
 
-// Verify JPEG SOI (FF D8) and EOI (FF D9), tolerating up to 512 trailing alignment/padding bytes
-// (some Sonix UVC controllers pad MJPEG payloads with 0x00/0xFF to DMA boundaries)
+// Verify JPEG SOI (FF D8) and EOI (FF D9), tolerating up to 512 trailing vendor/padding bytes
 static bool isCompleteJpegFrame(const std::vector<uint8_t>& buf, size_t& trimmedSizeOut) {
     if (buf.size() < 256) return false;
     if (buf[0] != 0xFF || buf[1] != 0xD8) return false;
@@ -67,12 +67,13 @@ static bool isCompleteJpegFrame(const std::vector<uint8_t>& buf, size_t& trimmed
             trimmedSizeOut = pos + 1;
             return true;
         }
-        // Only skip trailing 0x00/0xFF padding bytes past EOI
-        if (buf[pos] != 0x00 && buf[pos] != 0xFF) {
-            break;
-        }
     }
     return false;
+}
+
+static bool isBenignEmptyIsoStatus(int status, unsigned int actualLength) {
+    if (actualLength > 0) return false;
+    return status == -EXDEV || status == -ENOENT || status == -EREMOTEIO;
 }
 
 // Parse JPEG marker segments cleanly by segment length to locate DHT (FF C4) and SOS (FF DA)
@@ -204,9 +205,9 @@ Java_com_smartprint_app_scanner_UvcNativeBridge_nativeStartIsoStream(
     jclass cbClass = env->GetObjectClass(callbackObj);
     jmethodID onFrameMethod = env->GetMethodID(cbClass, "onMjpegFrame", "([B)V");
     jmethodID onHealthMethod = env->GetMethodID(cbClass, "onStreamHealth", "(III)V");
-    if (env->ExceptionCheck()) {
-        env->ExceptionClear();
-    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    jmethodID onDiagMethod = env->GetMethodID(cbClass, "onStreamDiagnostics", "(Ljava/lang/String;)V");
+    if (env->ExceptionCheck()) env->ExceptionClear();
     env->DeleteLocalRef(cbClass);
 
     if (!onFrameMethod) {
@@ -328,15 +329,31 @@ Java_com_smartprint_app_scanner_UvcNativeBridge_nativeStartIsoStream(
         jvm->DetachCurrentThread();
     });
 
-    auto enqueueFrameIfComplete = [&](std::vector<uint8_t>& buf, uint64_t& completeCnt, uint64_t& incompleteCnt) {
+    bool fallbackAllowMissingEoi = false;
+    uint64_t totalCompleteEver = 0;
+    size_t lastRawBytes = 0;
+
+    auto enqueueFrame = [&](std::vector<uint8_t>& buf, bool fromEof, uint64_t& completeCnt, uint64_t& incompleteCnt) {
+        if (buf.size() >= 64) {
+            lastRawBytes = buf.size();
+        }
         size_t validLen = 0;
-        if (!isCompleteJpegFrame(buf, validLen)) {
+        bool ok = isCompleteJpegFrame(buf, validLen);
+        if (!ok && fallbackAllowMissingEoi && (fromEof || buf.size() >= 16384) &&
+            buf.size() >= 10240 && buf[0] == 0xFF && buf[1] == 0xD8) {
+            buf.push_back(0xFF);
+            buf.push_back(0xD9);
+            validLen = buf.size();
+            ok = true;
+        }
+        if (!ok) {
             if (buf.size() >= 64) {
                 incompleteCnt++;
             }
             return;
         }
         completeCnt++;
+        totalCompleteEver++;
         {
             std::lock_guard<std::mutex> lock(queueMutex);
             pendingFrame.swap(buf);
@@ -352,12 +369,14 @@ Java_com_smartprint_app_scanner_UvcNativeBridge_nativeStartIsoStream(
     bool frameError = false;
     constexpr size_t kMaxFrameBytes = 6 * 1024 * 1024;
 
+    uint64_t rxPkts = 0;
     uint64_t completeFrames = 0;
     uint64_t incompleteFrames = 0;
     uint64_t dropPkts = 0;
     uint64_t errPkts = 0;
     int lastDropStatus = 0;
-    auto lastStatTime = std::chrono::steady_clock::now();
+    auto streamStartTime = std::chrono::steady_clock::now();
+    auto lastStatTime = streamStartTime;
 
     struct pollfd pfd{};
     pfd.fd = fd;
@@ -390,12 +409,16 @@ Java_com_smartprint_app_scanner_UvcNativeBridge_nativeStartIsoStream(
                 for (int p = 0; p < reaped->number_of_packets; ++p) {
                     const auto& desc = reaped->iso_frame_desc[p];
                     if (desc.status != 0) {
-                        dropPkts++;
                         lastDropStatus = desc.status;
+                        if (isBenignEmptyIsoStatus(desc.status, desc.actual_length)) {
+                            continue;
+                        }
+                        dropPkts++;
                         frameError = true;
                         continue;
                     }
                     if (desc.actual_length < 2) continue;
+                    rxPkts++;
 
                     const uint8_t* pkt = base + static_cast<size_t>(p) * maxPacketSize;
                     uint8_t hdrLen = pkt[0];
@@ -411,7 +434,7 @@ Java_com_smartprint_app_scanner_UvcNativeBridge_nativeStartIsoStream(
 
                     if (lastFid != -1 && fid != lastFid) {
                         if (!frameError && !frameBuf.empty()) {
-                            enqueueFrameIfComplete(frameBuf, completeFrames, incompleteFrames);
+                            enqueueFrame(frameBuf, false, completeFrames, incompleteFrames);
                         } else if (frameError && !frameBuf.empty()) {
                             incompleteFrames++;
                         }
@@ -438,7 +461,7 @@ Java_com_smartprint_app_scanner_UvcNativeBridge_nativeStartIsoStream(
 
                     if (eof) {
                         if (!frameError && !frameBuf.empty()) {
-                            enqueueFrameIfComplete(frameBuf, completeFrames, incompleteFrames);
+                            enqueueFrame(frameBuf, true, completeFrames, incompleteFrames);
                         } else if (frameError && !frameBuf.empty()) {
                             incompleteFrames++;
                         }
@@ -463,13 +486,41 @@ Java_com_smartprint_app_scanner_UvcNativeBridge_nativeStartIsoStream(
         }
 
         auto now = std::chrono::steady_clock::now();
-        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - lastStatTime).count() >= 2000) {
-            LOGI("UVC stats (2s): complete=%llu incomplete=%llu dropPkts=%llu errPkts=%llu lastDropStatus=%d",
-                 static_cast<unsigned long long>(completeFrames),
-                 static_cast<unsigned long long>(incompleteFrames),
-                 static_cast<unsigned long long>(dropPkts),
-                 static_cast<unsigned long long>(errPkts),
-                 lastDropStatus);
+        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - lastStatTime).count() >= 1800) {
+            auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - streamStartTime).count();
+            if (!fallbackAllowMissingEoi && elapsedMs >= 2000 && totalCompleteEver == 0 && incompleteFrames > 0) {
+                fallbackAllowMissingEoi = true;
+                LOGW("Enabling ISO missing-EOI fallback after 2s with 0 complete frames");
+            }
+
+            char diagBuf[220];
+            std::snprintf(
+                diagBuf,
+                sizeof(diagBuf),
+                "ISO alt=%d ep=0x%02x maxPkt=%d urbs=%d | pkts=%llu ok=%llu inc=%llu drop=%llu st=%d last=%zuB%s",
+                altSetting,
+                endpointAddress & 0xFF,
+                maxPacketSize,
+                submitted,
+                static_cast<unsigned long long>(rxPkts),
+                static_cast<unsigned long long>(completeFrames),
+                static_cast<unsigned long long>(incompleteFrames),
+                static_cast<unsigned long long>(dropPkts),
+                lastDropStatus,
+                lastRawBytes,
+                fallbackAllowMissingEoi ? " fb=1" : ""
+            );
+            LOGI("UVC diag: %s", diagBuf);
+
+            if (onDiagMethod) {
+                jstring jDiag = env->NewStringUTF(diagBuf);
+                if (jDiag) {
+                    env->CallVoidMethod(globalCb, onDiagMethod, jDiag);
+                    env->DeleteLocalRef(jDiag);
+                    if (env->ExceptionCheck()) env->ExceptionClear();
+                }
+            }
+
             if (onHealthMethod) {
                 env->CallVoidMethod(
                     globalCb,
@@ -478,10 +529,10 @@ Java_com_smartprint_app_scanner_UvcNativeBridge_nativeStartIsoStream(
                     static_cast<jint>(incompleteFrames),
                     static_cast<jint>(dropPkts)
                 );
-                if (env->ExceptionCheck()) {
-                    env->ExceptionClear();
-                }
+                if (env->ExceptionCheck()) env->ExceptionClear();
             }
+
+            rxPkts = 0;
             completeFrames = 0;
             incompleteFrames = 0;
             dropPkts = 0;

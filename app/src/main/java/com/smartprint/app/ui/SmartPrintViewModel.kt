@@ -66,6 +66,7 @@ data class PrintUiState(
     val docCameraRotationDeg: Int = 0,
     val docCameraError: String? = null,
     val docCameraHealthWarning: String? = null,
+    val docCameraDiagnostics: String? = null,
     val docCameraFps: Int = 0,
     // Offline OCR state
     val isRunningOcr: Boolean = false,
@@ -515,6 +516,7 @@ class SmartPrintViewModel(application: Application) : AndroidViewModel(applicati
                 docCameraActiveFrame = chosenFrame,
                 docCameraError = null,
                 docCameraHealthWarning = null,
+                docCameraDiagnostics = null,
                 docCameraFps = 0
             )
         }
@@ -561,6 +563,9 @@ class SmartPrintViewModel(application: Application) : AndroidViewModel(applicati
             },
             onHealthWarning = { warning ->
                 _uiState.update { it.copy(docCameraHealthWarning = warning) }
+            },
+            onDiagnostics = { diag ->
+                _uiState.update { it.copy(docCameraDiagnostics = diag) }
             }
         )
     }
@@ -631,6 +636,7 @@ class SmartPrintViewModel(application: Application) : AndroidViewModel(applicati
                 docCameraPreviewBitmap = null,
                 docCameraError = null,
                 docCameraHealthWarning = null,
+                docCameraDiagnostics = null,
                 docCameraFps = 0
             )
         }
