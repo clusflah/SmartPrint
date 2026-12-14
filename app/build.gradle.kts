@@ -21,8 +21,8 @@ android {
         applicationId = "com.smartprint.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 8
-        versionName = "1.2.5"
+        versionCode = 9
+        versionName = "1.3.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -78,9 +78,17 @@ android {
         buildConfig = true
     }
 
+    androidResources {
+        noCompress += "onnx"
+    }
+
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+        jniLibs {
+            useLegacyPackaging = true
+            pickFirsts += "**/libc++_shared.so"
         }
     }
 
@@ -114,8 +122,12 @@ dependencies {
     implementation("com.google.mlkit:text-recognition:16.0.1")
     implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
 
+    // On-device Offline Document Edge Detection (DocAligner LCNet100 ONNX)
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
+
     debugImplementation("androidx.compose.ui:ui-tooling")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.1")
+    testImplementation("com.microsoft.onnxruntime:onnxruntime:1.32.0")
 }

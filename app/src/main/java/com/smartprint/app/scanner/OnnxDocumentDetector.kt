@@ -1,0 +1,792 @@
+package com.smartprint.app.scanner
+
+import ai.onnxruntime.OnnxTensor
+import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtSession
+import android.content.Context
+import android.graphics.Bitmap
+import com.smartprint.app.model.DocumentQuad
+import com.smartprint.app.model.NormalizedPoint
+import java.io.File
+import java.nio.FloatBuffer
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.acos
+import kotlin.math.floor
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+enum class DetectionEngine {
+    ENGINE_ONNX,
+    ENGINE_CV_FALLBACK,
+    NONE
+}
+
+data class DocumentDetectionResult(
+    val quad: DocumentQuad?,
+    val engine: DetectionEngine,
+    val confidence: Float = 0f,
+    val inferenceMs: Long = 0L,
+    val detail: String = ""
+)
+
+data class HeatmapDecodeResult(
+    val quad: DocumentQuad?,
+    val cornerConfidences: FloatArray,
+    val minConfidence: Float,
+    val meanConfidence: Float,
+    val rejectReason: String? = null
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is HeatmapDecodeResult) return false
+        return quad == other.quad &&
+            cornerConfidences.contentEquals(other.cornerConfidences) &&
+            minConfidence == other.minConfidence &&
+            meanConfidence == other.meanConfidence &&
+            rejectReason == other.rejectReason
+    }
+
+    override fun hashCode(): Int {
+        var result = quad?.hashCode() ?: 0
+        result = 31 * result + cornerConfidences.contentHashCode()
+        result = 31 * result + minConfidence.hashCode()
+        result = 31 * result + meanConfidence.hashCode()
+        result = 31 * result + (rejectReason?.hashCode() ?: 0)
+        return result
+    }
+}
+
+/**
+ * Pure-JVM testable ONNX Runtime wrapper for DocAligner LCNet100 (`docaligner_lcnet100.onnx`).
+ *
+ * Strictly free of Android Framework / android.util.Log calls so unit tests can run
+ * real ONNX inference directly on JVM with `com.microsoft.onnxruntime:onnxruntime`.
+ */
+class OnnxDocumentModel private constructor(
+    private val env: OrtEnvironment,
+    private val session: OrtSession
+) : AutoCloseable {
+
+    private val sessionLock = Any()
+    @Volatile
+    private var closed = false
+
+    private val inputName: String = run {
+        val names = session.inputNames
+        if (names.contains(INPUT_NAME)) INPUT_NAME else (names.firstOrNull() ?: INPUT_NAME)
+    }
+
+    /**
+     * Runs DocAligner LCNet100 inference directly on an ARGB_8888 pixel array.
+     */
+    fun detectFromArgb(
+        argb: IntArray,
+        width: Int,
+        height: Int,
+        heatmapThreshold: Float = DEFAULT_HEATMAP_THRESHOLD,
+        minCornerPeak: Float = DEFAULT_MIN_CORNER_PEAK
+    ): DocumentDetectionResult {
+        if (width < 16 || height < 16 || argb.size < width * height) {
+            return DocumentDetectionResult(
+                quad = null,
+                engine = DetectionEngine.NONE,
+                detail = "Invalid input dimensions: ${width}x${height}"
+            )
+        }
+
+        val startNs = System.nanoTime()
+        fun elapsedMs(): Long = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+
+        val inputNchw = preprocessArgbToBgrNchw(argb, width, height, INPUT_SIZE, INPUT_SIZE)
+        val inputShape = longArrayOf(1L, 3L, INPUT_SIZE.toLong(), INPUT_SIZE.toLong())
+
+        val heatmapArray: FloatArray
+        val channels: Int
+        val hmH: Int
+        val hmW: Int
+
+        synchronized(sessionLock) {
+            if (closed) {
+                return DocumentDetectionResult(
+                    quad = null,
+                    engine = DetectionEngine.NONE,
+                    inferenceMs = elapsedMs(),
+                    detail = "ONNX session is closed"
+                )
+            }
+
+            OnnxTensor.createTensor(env, FloatBuffer.wrap(inputNchw), inputShape).use { inputTensor ->
+                session.run(mapOf(inputName to inputTensor)).use { result ->
+                    val opt = result.get(OUTPUT_NAME)
+                    val outputVal = if (opt.isPresent) opt.get() else result[0]
+                    val outputTensor = outputVal as? OnnxTensor
+                        ?: return DocumentDetectionResult(
+                            quad = null,
+                            engine = DetectionEngine.NONE,
+                            inferenceMs = elapsedMs(),
+                            detail = "Unexpected ONNX output type: ${outputVal?.javaClass?.simpleName}"
+                        )
+
+                    val shape = outputTensor.info.shape
+                    if (shape.size != 4 || shape[1] < 4L || shape[2] <= 0L || shape[3] <= 0L) {
+                        return DocumentDetectionResult(
+                            quad = null,
+                            engine = DetectionEngine.NONE,
+                            inferenceMs = elapsedMs(),
+                            detail = "Unexpected heatmap shape: ${shape.contentToString()}"
+                        )
+                    }
+
+                    channels = shape[1].toInt()
+                    hmH = shape[2].toInt()
+                    hmW = shape[3].toInt()
+
+                    val fb = outputTensor.floatBuffer
+                        ?: return DocumentDetectionResult(
+                            quad = null,
+                            engine = DetectionEngine.NONE,
+                            inferenceMs = elapsedMs(),
+                            detail = "Output tensor does not expose a FloatBuffer"
+                        )
+                    val dup = fb.duplicate()
+                    dup.rewind()
+                    val required = channels * hmH * hmW
+                    if (dup.remaining() < required) {
+                        return DocumentDetectionResult(
+                            quad = null,
+                            engine = DetectionEngine.NONE,
+                            inferenceMs = elapsedMs(),
+                            detail = "Heatmap buffer underflow: ${dup.remaining()} < $required"
+                        )
+                    }
+                    heatmapArray = FloatArray(required)
+                    dup.get(heatmapArray)
+                }
+            }
+        }
+
+        val decoded = decodeHeatmapToQuad(
+            heatmap = heatmapArray,
+            channels = channels,
+            hmH = hmH,
+            hmW = hmW,
+            threshold = heatmapThreshold,
+            minCornerPeak = minCornerPeak
+        )
+
+        val quad = decoded.quad
+            ?: return DocumentDetectionResult(
+                quad = null,
+                engine = DetectionEngine.NONE,
+                confidence = decoded.minConfidence,
+                inferenceMs = elapsedMs(),
+                detail = decoded.rejectReason ?: "Heatmap decode rejected"
+            )
+
+        // Avoid returning a meaningless micro-crop when all 4 edges sit flush on [0, 1] without dark borders
+        if (quad.isFullPage(0.008f) && !hasVisibleOuterBorder(argb, width, height)) {
+            return DocumentDetectionResult(
+                quad = null,
+                engine = DetectionEngine.NONE,
+                confidence = decoded.meanConfidence,
+                inferenceMs = elapsedMs(),
+                detail = "FULL_FRAME_NO_BORDER"
+            )
+        }
+
+        return DocumentDetectionResult(
+            quad = quad,
+            engine = DetectionEngine.ENGINE_ONNX,
+            confidence = decoded.meanConfidence,
+            inferenceMs = elapsedMs(),
+            detail = "ONNX ok (min=${"%.2f".format(decoded.minConfidence)}, mean=${"%.2f".format(decoded.meanConfidence)})"
+        )
+    }
+
+    override fun close() {
+        synchronized(sessionLock) {
+            if (!closed) {
+                closed = true
+                runCatching { session.close() }
+            }
+        }
+    }
+
+    companion object {
+        const val MODEL_ASSET_PATH = "models/docaligner_lcnet100.onnx"
+        const val INPUT_NAME = "img"
+        const val OUTPUT_NAME = "heatmap"
+        const val INPUT_SIZE = 256
+        const val DEFAULT_HEATMAP_THRESHOLD = 0.25f
+        const val DEFAULT_MIN_CORNER_PEAK = 0.30f
+
+        fun defaultThreadCount(): Int {
+            val cpus = Runtime.getRuntime().availableProcessors()
+            return (cpus / 2).coerceIn(2, 4)
+        }
+
+        fun fromBytes(
+            modelBytes: ByteArray,
+            intraOpThreads: Int = defaultThreadCount()
+        ): OnnxDocumentModel {
+            val env = OrtEnvironment.getEnvironment()
+            val session = OrtSession.SessionOptions().use { opts ->
+                opts.setIntraOpNumThreads(intraOpThreads.coerceIn(1, 8))
+                opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                env.createSession(modelBytes, opts)
+            }
+            return OnnxDocumentModel(env, session)
+        }
+
+        fun fromFile(
+            modelFile: File,
+            intraOpThreads: Int = defaultThreadCount()
+        ): OnnxDocumentModel {
+            require(modelFile.exists() && modelFile.isFile) {
+                "ONNX model file not found: ${modelFile.absolutePath}"
+            }
+            val env = OrtEnvironment.getEnvironment()
+            val session = OrtSession.SessionOptions().use { opts ->
+                opts.setIntraOpNumThreads(intraOpThreads.coerceIn(1, 8))
+                opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                env.createSession(modelFile.absolutePath, opts)
+            }
+            return OnnxDocumentModel(env, session)
+        }
+
+        /**
+         * Converts ARGB_8888 pixels to DocAligner NCHW Float32 tensor in BGR order normalized by / 255.0f.
+         * Uses bilinear resampling when source size differs from [targetW] x [targetH].
+         */
+        fun preprocessArgbToBgrNchw(
+            argb: IntArray,
+            width: Int,
+            height: Int,
+            targetW: Int = INPUT_SIZE,
+            targetH: Int = INPUT_SIZE
+        ): FloatArray {
+            val planeSize = targetW * targetH
+            val out = FloatArray(3 * planeSize)
+            val inv255 = 1f / 255f
+
+            if (width == targetW && height == targetH) {
+                for (i in 0 until planeSize) {
+                    val c = argb[i]
+                    val r = (c ushr 16) and 0xFF
+                    val g = (c ushr 8) and 0xFF
+                    val b = c and 0xFF
+                    out[i] = b * inv255
+                    out[planeSize + i] = g * inv255
+                    out[2 * planeSize + i] = r * inv255
+                }
+                return out
+            }
+
+            val maxX = width - 1
+            val maxY = height - 1
+            val scaleX = width.toFloat() / targetW.toFloat()
+            val scaleY = height.toFloat() / targetH.toFloat()
+
+            for (dy in 0 until targetH) {
+                val sy = ((dy + 0.5f) * scaleY - 0.5f).coerceIn(0f, maxY.toFloat())
+                val y0 = floor(sy).toInt().coerceIn(0, maxY)
+                val y1 = min(y0 + 1, maxY)
+                val fy = sy - y0
+                val row0 = y0 * width
+                val row1 = y1 * width
+                val dstRow = dy * targetW
+
+                for (dx in 0 until targetW) {
+                    val sx = ((dx + 0.5f) * scaleX - 0.5f).coerceIn(0f, maxX.toFloat())
+                    val x0 = floor(sx).toInt().coerceIn(0, maxX)
+                    val x1 = min(x0 + 1, maxX)
+                    val fx = sx - x0
+
+                    val c00 = argb[row0 + x0]
+                    val c10 = argb[row0 + x1]
+                    val c01 = argb[row1 + x0]
+                    val c11 = argb[row1 + x1]
+
+                    val w00 = (1f - fx) * (1f - fy)
+                    val w10 = fx * (1f - fy)
+                    val w01 = (1f - fx) * fy
+                    val w11 = fx * fy
+
+                    val r = ((c00 ushr 16) and 0xFF) * w00 +
+                        ((c10 ushr 16) and 0xFF) * w10 +
+                        ((c01 ushr 16) and 0xFF) * w01 +
+                        ((c11 ushr 16) and 0xFF) * w11
+                    val g = ((c00 ushr 8) and 0xFF) * w00 +
+                        ((c10 ushr 8) and 0xFF) * w10 +
+                        ((c01 ushr 8) and 0xFF) * w01 +
+                        ((c11 ushr 8) and 0xFF) * w11
+                    val b = (c00 and 0xFF) * w00 +
+                        (c10 and 0xFF) * w10 +
+                        (c01 and 0xFF) * w01 +
+                        (c11 and 0xFF) * w11
+
+                    val dstIdx = dstRow + dx
+                    out[dstIdx] = b * inv255
+                    out[planeSize + dstIdx] = g * inv255
+                    out[2 * planeSize + dstIdx] = r * inv255
+                }
+            }
+            return out
+        }
+
+        /**
+         * Decodes a flattened `[1, 4, hmH, hmW]` probability heatmap into a canonical clockwise [DocumentQuad]
+         * using per-channel adaptive thresholding, 4-connected dominant component extraction (weighted by
+         * probability mass), sub-pixel centroid estimation, and strict geometric validation.
+         */
+        fun decodeHeatmapToQuad(
+            heatmap: FloatArray,
+            channels: Int,
+            hmH: Int,
+            hmW: Int,
+            threshold: Float = DEFAULT_HEATMAP_THRESHOLD,
+            minCornerPeak: Float = DEFAULT_MIN_CORNER_PEAK
+        ): HeatmapDecodeResult {
+            val confs = FloatArray(4)
+            if (channels < 4 || hmH <= 0 || hmW <= 0) {
+                return HeatmapDecodeResult(null, confs, 0f, 0f, "INVALID_HEATMAP_DIM")
+            }
+            val planeSize = hmH * hmW
+            if (heatmap.size < 4 * planeSize) {
+                return HeatmapDecodeResult(null, confs, 0f, 0f, "HEATMAP_SIZE_MISMATCH")
+            }
+
+            val visited = BooleanArray(planeSize)
+            val queue = IntArray(planeSize)
+            val points = ArrayList<NormalizedPoint>(4)
+
+            for (ch in 0 until 4) {
+                val offset = ch * planeSize
+                var peakVal = 0f
+                for (i in 0 until planeSize) {
+                    val v = heatmap[offset + i]
+                    if (v > peakVal) peakVal = v
+                }
+                confs[ch] = peakVal
+
+                val effectiveMinPeak = max(minCornerPeak, threshold)
+                if (peakVal < effectiveMinPeak) {
+                    return HeatmapDecodeResult(
+                        quad = null,
+                        cornerConfidences = confs,
+                        minConfidence = confs.minOrNull() ?: 0f,
+                        meanConfidence = confs.average().toFloat(),
+                        rejectReason = "LOW_CONFIDENCE_CH_$ch(${"%.2f".format(peakVal)})"
+                    )
+                }
+
+                val activeThresh = max(threshold, peakVal * 0.35f)
+                visited.fill(false)
+
+                var bestMass = -1.0
+                var bestPeak = -1f
+                var bestWeightedX = 0.0
+                var bestWeightedY = 0.0
+                var bestCount = 0
+
+                for (start in 0 until planeSize) {
+                    if (visited[start] || heatmap[offset + start] < activeThresh) continue
+
+                    var head = 0
+                    var tail = 0
+                    visited[start] = true
+                    queue[tail++] = start
+
+                    var mass = 0.0
+                    var compPeak = 0f
+                    var sumX = 0.0
+                    var sumY = 0.0
+                    var count = 0
+
+                    while (head < tail) {
+                        val idx = queue[head++]
+                        val x = idx % hmW
+                        val y = idx / hmW
+                        val v = heatmap[offset + idx]
+                        val wVal = v.toDouble()
+                        mass += wVal
+                        sumX += x * wVal
+                        sumY += y * wVal
+                        if (v > compPeak) compPeak = v
+                        count++
+
+                        if (x > 0) {
+                            val ni = idx - 1
+                            if (!visited[ni] && heatmap[offset + ni] >= activeThresh) {
+                                visited[ni] = true
+                                queue[tail++] = ni
+                            }
+                        }
+                        if (x < hmW - 1) {
+                            val ni = idx + 1
+                            if (!visited[ni] && heatmap[offset + ni] >= activeThresh) {
+                                visited[ni] = true
+                                queue[tail++] = ni
+                            }
+                        }
+                        if (y > 0) {
+                            val ni = idx - hmW
+                            if (!visited[ni] && heatmap[offset + ni] >= activeThresh) {
+                                visited[ni] = true
+                                queue[tail++] = ni
+                            }
+                        }
+                        if (y < hmH - 1) {
+                            val ni = idx + hmW
+                            if (!visited[ni] && heatmap[offset + ni] >= activeThresh) {
+                                visited[ni] = true
+                                queue[tail++] = ni
+                            }
+                        }
+                    }
+
+                    // Prefer highest probability mass; tie-break by peak probability (min area >= 1 pixel)
+                    if (count >= 1 && (mass > bestMass || (mass == bestMass && compPeak > bestPeak))) {
+                        bestMass = mass
+                        bestPeak = compPeak
+                        bestWeightedX = sumX
+                        bestWeightedY = sumY
+                        bestCount = count
+                    }
+                }
+
+                if (bestCount < 1 || bestMass <= 1e-6) {
+                    return HeatmapDecodeResult(
+                        quad = null,
+                        cornerConfidences = confs,
+                        minConfidence = confs.minOrNull() ?: 0f,
+                        meanConfidence = confs.average().toFloat(),
+                        rejectReason = "NO_COMPONENT_CH_$ch"
+                    )
+                }
+
+                val cx = ((bestWeightedX / bestMass) + 0.5) / hmW.toDouble()
+                val cy = ((bestWeightedY / bestMass) + 0.5) / hmH.toDouble()
+                points.add(NormalizedPoint(cx.toFloat(), cy.toFloat()).clamped())
+            }
+
+            val ordered = DocumentRectifier.orderPointsClockwise(points)
+            val minConf = confs.minOrNull() ?: 0f
+            val meanConf = confs.average().toFloat()
+
+            if (!isValidDetectedQuad(ordered)) {
+                return HeatmapDecodeResult(
+                    quad = null,
+                    cornerConfidences = confs,
+                    minConfidence = minConf,
+                    meanConfidence = meanConf,
+                    rejectReason = "GEOMETRY_REJECTED"
+                )
+            }
+
+            return HeatmapDecodeResult(
+                quad = ordered,
+                cornerConfidences = confs,
+                minConfidence = minConf,
+                meanConfidence = meanConf,
+                rejectReason = null
+            )
+        }
+
+        /**
+         * Geometric sanity gate for decoded document quads (convexity, area, edge lengths, angles, opposite ratio).
+         */
+        fun isValidDetectedQuad(quad: DocumentQuad): Boolean {
+            if (!quad.isConvex()) return false
+            val area = quad.area()
+            if (area < 0.06f || area > 0.999f) return false
+
+            val pts = quad.asList()
+            val sides = FloatArray(4)
+            for (i in 0 until 4) {
+                val a = pts[i]
+                val b = pts[(i + 1) % 4]
+                sides[i] = hypot((b.x - a.x).toDouble(), (b.y - a.y).toDouble()).toFloat()
+                if (sides[i] < 0.12f) return false
+            }
+
+            val horizRatio = min(sides[0], sides[2]) / max(sides[0], sides[2])
+            val vertRatio = min(sides[1], sides[3]) / max(sides[1], sides[3])
+            if (horizRatio < 0.30f || vertRatio < 0.30f) return false
+
+            for (i in 0 until 4) {
+                val prev = pts[(i + 3) % 4]
+                val curr = pts[i]
+                val next = pts[(i + 1) % 4]
+                val v1x = prev.x - curr.x
+                val v1y = prev.y - curr.y
+                val v2x = next.x - curr.x
+                val v2y = next.y - curr.y
+                val denom = hypot(v1x.toDouble(), v1y.toDouble()) * hypot(v2x.toDouble(), v2y.toDouble())
+                if (denom < 1e-5) return false
+                val cosA = ((v1x * v2x + v1y * v2y) / denom).coerceIn(-1.0, 1.0)
+                val angleDeg = acos(cosA) * 180.0 / PI
+                if (angleDeg < 35.0 || angleDeg > 145.0) return false
+            }
+            return true
+        }
+
+        /**
+         * Checks whether the outer 2px border ring has noticeably darker background pixels than the center paper.
+         */
+        internal fun hasVisibleOuterBorder(argb: IntArray, w: Int, h: Int): Boolean {
+            if (w < 16 || h < 16) return false
+            val x0 = (w * 0.25f).roundToInt()
+            val x1 = (w * 0.75f).roundToInt()
+            val y0 = (h * 0.25f).roundToInt()
+            val y1 = (h * 0.75f).roundToInt()
+            val centerHist = IntArray(256)
+            var centerCnt = 0
+            for (y in y0 until y1 step 2) {
+                val row = y * w
+                for (x in x0 until x1 step 2) {
+                    val lum = lumaOf(argb[row + x]).roundToInt().coerceIn(0, 255)
+                    centerHist[lum]++
+                    centerCnt++
+                }
+            }
+            if (centerCnt == 0) return false
+            val target = (centerCnt * 0.80f).roundToInt().coerceIn(1, centerCnt)
+            var acc = 0
+            var paperP80 = 200
+            for (b in 0..255) {
+                acc += centerHist[b]
+                if (acc >= target) {
+                    paperP80 = b
+                    break
+                }
+            }
+            val darkThresh = (paperP80 - 30).coerceAtLeast(40)
+            var borderCnt = 0
+            var darkCnt = 0
+            for (y in 0 until h) {
+                val row = y * w
+                if (y <= 1 || y >= h - 2) {
+                    for (x in 0 until w) {
+                        borderCnt++
+                        if (lumaOf(argb[row + x]) < darkThresh) darkCnt++
+                    }
+                } else {
+                    for (x in intArrayOf(0, 1, w - 2, w - 1)) {
+                        borderCnt++
+                        if (lumaOf(argb[row + x]) < darkThresh) darkCnt++
+                    }
+                }
+            }
+            return borderCnt > 0 && (darkCnt.toFloat() / borderCnt) >= 0.08f
+        }
+
+        private fun lumaOf(c: Int): Float {
+            val r = (c ushr 16) and 0xFF
+            val g = (c ushr 8) and 0xFF
+            val b = c and 0xFF
+            return 0.299f * r + 0.587f * g + 0.114f * b
+        }
+    }
+}
+
+/**
+ * Application-level thread-safe lazy cache for Android asset-backed [OnnxDocumentModel].
+ */
+object OnnxDocumentDetector {
+
+    private val initLock = Any()
+
+    @Volatile
+    private var cachedModel: OnnxDocumentModel? = null
+
+    @Volatile
+    private var loadAttempted = false
+
+    @Volatile
+    private var lastLoadError: String? = null
+
+    private fun getOrCreateModel(context: Context): OnnxDocumentModel? {
+        cachedModel?.let { return it }
+        if (loadAttempted) return null
+        synchronized(initLock) {
+            cachedModel?.let { return it }
+            if (loadAttempted) return null
+            loadAttempted = true
+            return try {
+                val appContext = context.applicationContext
+                val modelBytes = appContext.assets.open(OnnxDocumentModel.MODEL_ASSET_PATH).use { it.readBytes() }
+                OnnxDocumentModel.fromBytes(modelBytes).also {
+                    cachedModel = it
+                    lastLoadError = null
+                }
+            } catch (t: Throwable) {
+                lastLoadError = "${t.javaClass.simpleName}: ${t.message}"
+                null
+            }
+        }
+    }
+
+    /**
+     * Runs Tier-1 ONNX inference on an Android [Bitmap]. Safely returns NONE on load/runtime error.
+     */
+    fun detect(context: Context, bitmap: Bitmap): DocumentDetectionResult {
+        if (bitmap.isRecycled || bitmap.width < 16 || bitmap.height < 16) {
+            return DocumentDetectionResult(null, DetectionEngine.NONE, detail = "Invalid bitmap")
+        }
+        val model = getOrCreateModel(context)
+            ?: return DocumentDetectionResult(
+                quad = null,
+                engine = DetectionEngine.NONE,
+                detail = lastLoadError ?: "ONNX model unavailable"
+            )
+
+        val scaled = if (bitmap.width == OnnxDocumentModel.INPUT_SIZE && bitmap.height == OnnxDocumentModel.INPUT_SIZE) {
+            bitmap
+        } else {
+            Bitmap.createScaledBitmap(
+                bitmap,
+                OnnxDocumentModel.INPUT_SIZE,
+                OnnxDocumentModel.INPUT_SIZE,
+                true
+            )
+        }
+        return try {
+            val pixels = IntArray(OnnxDocumentModel.INPUT_SIZE * OnnxDocumentModel.INPUT_SIZE)
+            scaled.getPixels(
+                pixels,
+                0,
+                OnnxDocumentModel.INPUT_SIZE,
+                0,
+                0,
+                OnnxDocumentModel.INPUT_SIZE,
+                OnnxDocumentModel.INPUT_SIZE
+            )
+            model.detectFromArgb(pixels, OnnxDocumentModel.INPUT_SIZE, OnnxDocumentModel.INPUT_SIZE)
+        } catch (t: Throwable) {
+            DocumentDetectionResult(
+                quad = null,
+                engine = DetectionEngine.NONE,
+                detail = "ONNX runtime error: ${t.javaClass.simpleName}: ${t.message}"
+            )
+        } finally {
+            if (scaled !== bitmap && !scaled.isRecycled) {
+                scaled.recycle()
+            }
+        }
+    }
+
+    fun release() {
+        synchronized(initLock) {
+            cachedModel?.close()
+            cachedModel = null
+            loadAttempted = false
+            lastLoadError = null
+        }
+    }
+}
+
+/**
+ * Hybrid Cascade Document Boundary Detector:
+ * - Tier 1: DocAligner LCNet100 ONNX model (high accuracy across low-contrast desks, shadows & clutter)
+ * - Tier 2: Pure-Kotlin DocumentRectifier traditional CV engine (guaranteed offline fallback)
+ */
+object HybridDocumentDetector {
+
+    /**
+     * Android entry point for camera captures, doc-camera shots, and DocumentCropScreen.
+     */
+    fun detectDocumentQuad(context: Context, bitmap: Bitmap): DocumentDetectionResult {
+        val onnxResult = runCatching {
+            OnnxDocumentDetector.detect(context, bitmap)
+        }.getOrElse { t ->
+            DocumentDetectionResult(
+                quad = null,
+                engine = DetectionEngine.NONE,
+                detail = "ONNX exception: ${t.javaClass.simpleName}: ${t.message}"
+            )
+        }
+
+        if (onnxResult.quad != null) {
+            return onnxResult
+        }
+
+        // Tier 2: Seamless fallback to pure-Kotlin CV detector
+        val cvStartNs = System.nanoTime()
+        val cvQuad = runCatching {
+            DocumentRectifier.detectDocumentQuad(bitmap)
+        }.getOrNull()
+        val cvMs = ((System.nanoTime() - cvStartNs) / 1_000_000L).coerceAtLeast(0L)
+
+        return if (cvQuad != null) {
+            DocumentDetectionResult(
+                quad = cvQuad,
+                engine = DetectionEngine.ENGINE_CV_FALLBACK,
+                confidence = 0.5f,
+                inferenceMs = cvMs,
+                detail = "CV fallback after ONNX (${onnxResult.detail})"
+            )
+        } else {
+            DocumentDetectionResult(
+                quad = null,
+                engine = DetectionEngine.NONE,
+                inferenceMs = onnxResult.inferenceMs + cvMs,
+                detail = "Both ONNX (${onnxResult.detail}) and CV returned null"
+            )
+        }
+    }
+
+    /**
+     * Pure-JVM testable entry point for full Hybrid Cascade verification.
+     */
+    fun detectFromArgb(
+        model: OnnxDocumentModel?,
+        argb: IntArray,
+        width: Int,
+        height: Int
+    ): DocumentDetectionResult {
+        val onnxResult = if (model != null) {
+            runCatching {
+                model.detectFromArgb(argb, width, height)
+            }.getOrElse { t ->
+                DocumentDetectionResult(
+                    quad = null,
+                    engine = DetectionEngine.NONE,
+                    detail = "ONNX exception: ${t.javaClass.simpleName}: ${t.message}"
+                )
+            }
+        } else {
+            DocumentDetectionResult(null, DetectionEngine.NONE, detail = "Model is null")
+        }
+
+        if (onnxResult.quad != null) {
+            return onnxResult
+        }
+
+        val cvStartNs = System.nanoTime()
+        val cvQuad = runCatching {
+            DocumentRectifier.detectDocumentQuadFromArgb(argb, width, height)
+        }.getOrNull()
+        val cvMs = ((System.nanoTime() - cvStartNs) / 1_000_000L).coerceAtLeast(0L)
+
+        return if (cvQuad != null) {
+            DocumentDetectionResult(
+                quad = cvQuad,
+                engine = DetectionEngine.ENGINE_CV_FALLBACK,
+                confidence = 0.5f,
+                inferenceMs = cvMs,
+                detail = "CV fallback after ONNX (${onnxResult.detail})"
+            )
+        } else {
+            DocumentDetectionResult(
+                quad = null,
+                engine = DetectionEngine.NONE,
+                inferenceMs = onnxResult.inferenceMs + cvMs,
+                detail = "Both ONNX (${onnxResult.detail}) and CV returned null"
+            )
+        }
+    }
+}

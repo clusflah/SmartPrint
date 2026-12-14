@@ -49,16 +49,30 @@ class ScanDocumentExporter(private val context: Context) {
     }
 
     /**
-     * Automatically detects the 4 corners of the document in [imageFile] (in EXIF-upright normalized coords).
+     * Automatically detects the 4 corners of the document in [imageFile] (in EXIF-upright normalized coords)
+     * using the Hybrid Cascade engine (Tier 1: DocAligner LCNet100 ONNX -> Tier 2: DocumentRectifier CV fallback).
      */
-    suspend fun detectDocumentQuad(imageFile: File): DocumentQuad? = withContext(Dispatchers.Default) {
-        val preview = decodeUprightScaled(imageFile, maxDim = 960) ?: return@withContext null
-        try {
-            DocumentRectifier.detectDocumentQuad(preview)
-        } finally {
-            if (!preview.isRecycled) preview.recycle()
+    suspend fun detectDocumentQuad(imageFile: File): DocumentQuad? =
+        detectDocumentQuadWithDetails(imageFile).quad
+
+    /**
+     * Detailed detection returning both the normalized [DocumentQuad] and engine provenance
+     * ([DetectionEngine.ENGINE_ONNX] / [DetectionEngine.ENGINE_CV_FALLBACK] / [DetectionEngine.NONE]).
+     */
+    suspend fun detectDocumentQuadWithDetails(imageFile: File): DocumentDetectionResult =
+        withContext(Dispatchers.Default) {
+            val preview = decodeUprightScaled(imageFile, maxDim = 960)
+                ?: return@withContext DocumentDetectionResult(
+                    quad = null,
+                    engine = DetectionEngine.NONE,
+                    detail = "Failed to decode image preview"
+                )
+            try {
+                HybridDocumentDetector.detectDocumentQuad(context, preview)
+            } finally {
+                if (!preview.isRecycled) preview.recycle()
+            }
         }
-    }
 
     /**
      * Applies non-destructive pipeline on [page.originalFile]:

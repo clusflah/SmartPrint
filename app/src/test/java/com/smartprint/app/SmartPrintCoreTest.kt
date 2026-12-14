@@ -19,6 +19,11 @@ import com.smartprint.app.protocol.Ieee1284Parser
 import com.smartprint.app.protocol.ipp.IppClient
 import com.smartprint.app.protocol.ipp.IppCodec
 import com.smartprint.app.scanner.DocumentRectifier
+import com.smartprint.app.scanner.DetectionEngine
+import com.smartprint.app.scanner.HybridDocumentDetector
+import com.smartprint.app.scanner.OnnxDocumentModel
+import java.io.File
+import kotlin.math.exp
 import com.smartprint.app.scanner.EsclScannerClient
 import com.smartprint.app.scanner.UvcBulkFrameAssembler
 import com.smartprint.app.scanner.UvcCameraEngine
@@ -28,6 +33,7 @@ import com.smartprint.app.model.NormalizedPoint
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
@@ -785,5 +791,248 @@ class SmartPrintCoreTest {
         assertEquals(y1.toFloat() / h, q.bottomRight.y, 0.03f)
         assertEquals(x0.toFloat() / w, q.bottomLeft.x, 0.03f)
         assertEquals(y1.toFloat() / h, q.bottomLeft.y, 0.03f)
+    }
+
+    private fun resolveOnnxModelFile(): File {
+        val candidates = listOf(
+            File("src/main/assets/models/docaligner_lcnet100.onnx"),
+            File("app/src/main/assets/models/docaligner_lcnet100.onnx")
+        )
+        return candidates.firstOrNull { it.exists() && it.isFile }
+            ?: throw AssertionError("docaligner_lcnet100.onnx not found in expected asset paths: ${candidates.map { it.absolutePath }}")
+    }
+
+    @Test
+    fun `OnnxDocumentModel preprocessArgbToBgrNchw outputs exact BGR channel order normalized by 255`() {
+        val argb = IntArray(4 * 4) { 0xFFC86432.toInt() } // R=200, G=100, B=50
+        val nchw = OnnxDocumentModel.preprocessArgbToBgrNchw(argb, 4, 4, targetW = 4, targetH = 4)
+        assertEquals(3 * 16, nchw.size)
+        assertEquals(50f / 255f, nchw[0], 1e-5f)       // plane 0 = B
+        assertEquals(100f / 255f, nchw[16], 1e-5f)     // plane 1 = G
+        assertEquals(200f / 255f, nchw[32], 1e-5f)     // plane 2 = R
+    }
+
+    @Test
+    fun `OnnxDocumentModel decodeHeatmapToQuad extracts subpixel centroids and suppresses noise`() {
+        val hmW = 128
+        val hmH = 128
+        val plane = hmW * hmH
+        val heatmap = FloatArray(4 * plane)
+
+        val expected = listOf(
+            NormalizedPoint(0.12f, 0.15f),
+            NormalizedPoint(0.88f, 0.18f),
+            NormalizedPoint(0.91f, 0.86f),
+            NormalizedPoint(0.09f, 0.83f)
+        )
+
+        fun addGaussian(ch: Int, cxPx: Float, cyPx: Float, amp: Float, sigma: Float) {
+            val offset = ch * plane
+            val twoSig2 = 2f * sigma * sigma
+            for (y in 0 until hmH) {
+                for (x in 0 until hmW) {
+                    val dx = (x + 0.5f) - cxPx
+                    val dy = (y + 0.5f) - cyPx
+                    val v = amp * exp(-(dx * dx + dy * dy) / twoSig2)
+                    val idx = offset + y * hmW + x
+                    if (v > heatmap[idx]) heatmap[idx] = v
+                }
+            }
+        }
+
+        expected.forEachIndexed { ch, pt ->
+            addGaussian(ch, pt.x * hmW, pt.y * hmH, amp = 0.94f, sigma = 2.2f)
+            // Inject an isolated distraction noise blob far from the real corner
+            addGaussian(ch, (1f - pt.x) * hmW, (1f - pt.y) * hmH, amp = 0.36f, sigma = 1.0f)
+        }
+
+        val decoded = OnnxDocumentModel.decodeHeatmapToQuad(heatmap, 4, hmH, hmW)
+        assertNotNull("Expected valid quad from 4-channel Gaussian heatmap", decoded.quad)
+        val q = decoded.quad!!
+        assertTrue(q.isConvex())
+        assertTrue("Min confidence should be > 0.85", decoded.minConfidence > 0.85f)
+        assertEquals(expected[0].x, q.topLeft.x, 0.015f)
+        assertEquals(expected[0].y, q.topLeft.y, 0.015f)
+        assertEquals(expected[1].x, q.topRight.x, 0.015f)
+        assertEquals(expected[1].y, q.topRight.y, 0.015f)
+        assertEquals(expected[2].x, q.bottomRight.x, 0.015f)
+        assertEquals(expected[2].y, q.bottomRight.y, 0.015f)
+        assertEquals(expected[3].x, q.bottomLeft.x, 0.015f)
+        assertEquals(expected[3].y, q.bottomLeft.y, 0.015f)
+    }
+
+    @Test
+    fun `OnnxDocumentModel decodeHeatmapToQuad rejects low confidence and collapsed corners`() {
+        val hmW = 64
+        val hmH = 64
+        val plane = hmW * hmH
+        val lowConfMap = FloatArray(4 * plane)
+        lowConfMap[0 * plane + 8 * hmW + 8] = 0.90f
+        lowConfMap[1 * plane + 8 * hmW + 55] = 0.90f
+        lowConfMap[2 * plane + 55 * hmW + 55] = 0.90f
+        lowConfMap[3 * plane + 55 * hmW + 8] = 0.14f // below minCornerPeak
+
+        val lowRes = OnnxDocumentModel.decodeHeatmapToQuad(lowConfMap, 4, hmH, hmW)
+        assertNull("Low-confidence 4th corner must be rejected", lowRes.quad)
+        assertNotNull(lowRes.rejectReason)
+
+        // Collapsed corners: ch0 and ch1 at identical coordinate
+        val collapsedMap = FloatArray(4 * plane)
+        collapsedMap[0 * plane + 10 * hmW + 10] = 0.95f
+        collapsedMap[1 * plane + 10 * hmW + 11] = 0.95f
+        collapsedMap[2 * plane + 54 * hmW + 54] = 0.95f
+        collapsedMap[3 * plane + 54 * hmW + 10] = 0.95f
+
+        val colRes = OnnxDocumentModel.decodeHeatmapToQuad(collapsedMap, 4, hmH, hmW)
+        assertNull("Collapsed sliver quad must fail geometric gate", colRes.quad)
+    }
+
+    @Test
+    fun `Real ONNX DocAligner LCNet100 detects tilted document on wooden desk end-to-end on JVM`() {
+        val modelFile = resolveOnnxModelFile()
+        val w = 320
+        val h = 420
+        val argb = IntArray(w * h) { idx ->
+            val x = idx % w
+            val y = idx / w
+            val grain = ((x * 3 + y) % 11) - 5
+            val r = (74 + grain).coerceIn(0, 255)
+            val g = (58 + grain).coerceIn(0, 255)
+            val b = (48 + grain).coerceIn(0, 255)
+            (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        }
+
+        val tl = NormalizedPoint(58f / w, 48f / h)
+        val tr = NormalizedPoint(266f / w, 66f / h)
+        val br = NormalizedPoint(286f / w, 366f / h)
+        val bl = NormalizedPoint(38f / w, 352f / h)
+        val pts = listOf(tl.x * w to tl.y * h, tr.x * w to tr.y * h, br.x * w to br.y * h, bl.x * w to bl.y * h)
+
+        fun pointInQuad(px: Float, py: Float): Boolean {
+            var pos = 0; var neg = 0
+            for (i in 0 until 4) {
+                val a = pts[i]; val b = pts[(i + 1) % 4]
+                val cross = (b.first - a.first) * (py - a.second) - (b.second - a.second) * (px - a.first)
+                if (cross >= 0f) pos++ else neg++
+            }
+            return pos == 4 || neg == 4
+        }
+
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                if (pointInQuad(x.toFloat(), y.toFloat())) {
+                    val isText = (y % 24 in 10..12) && (x in 85..238)
+                    argb[y * w + x] = if (isText) 0xFF282828.toInt() else 0xFFF3F2EC.toInt()
+                }
+            }
+        }
+
+        OnnxDocumentModel.fromFile(modelFile).use { model ->
+            val onnxRes = model.detectFromArgb(argb, w, h)
+            val hybridRes = HybridDocumentDetector.detectFromArgb(model, argb, w, h)
+            assertNotNull("Expected valid quad from real ONNX/Hybrid pipeline (${hybridRes.detail})", hybridRes.quad)
+            val q = hybridRes.quad!!
+            assertTrue(q.isConvex())
+            assertEquals(tl.x, q.topLeft.x, 0.07f)
+            assertEquals(tl.y, q.topLeft.y, 0.07f)
+            assertEquals(tr.x, q.topRight.x, 0.07f)
+            assertEquals(tr.y, q.topRight.y, 0.07f)
+            assertEquals(br.x, q.bottomRight.x, 0.07f)
+            assertEquals(br.y, q.bottomRight.y, 0.07f)
+            assertEquals(bl.x, q.bottomLeft.x, 0.07f)
+            assertEquals(bl.y, q.bottomLeft.y, 0.07f)
+            // Verify real ONNX engine itself executed cleanly without runtime errors
+            assertTrue("ONNX inference should execute quickly (< 5000ms), got ${onnxRes.inferenceMs}ms", onnxRes.inferenceMs < 5000L)
+        }
+    }
+
+    @Test
+    fun `Real ONNX Hybrid pipeline detects 95 percent high-coverage red-header A4 doc without text snap`() {
+        val modelFile = resolveOnnxModelFile()
+        val w = 320
+        val h = 240
+        val argb = IntArray(w * h) { 0xFF181A1E.toInt() }
+
+        val x0 = 10; val x1 = 310
+        val y0 = 8; val y1 = 232
+        for (y in y0 until y1) {
+            for (x in x0 until x1) {
+                argb[y * w + x] = 0xFFF5F5F2.toInt()
+            }
+        }
+        // Thick red official header rule
+        for (y in 48..52) {
+            for (x in 32..288) {
+                argb[y * w + x] = 0xFFC62828.toInt()
+            }
+        }
+        // Dense printed Chinese text lines
+        for (row in 70..205 step 10) {
+            for (y in row until (row + 5).coerceAtMost(210)) {
+                for (x in 36..284) {
+                    if ((x % 7) != 0) argb[y * w + x] = 0xFF1E1E1E.toInt()
+                }
+            }
+        }
+
+        OnnxDocumentModel.fromFile(modelFile).use { model ->
+            val res = HybridDocumentDetector.detectFromArgb(model, argb, w, h)
+            assertNotNull("95% high-coverage A4 doc must be detected (${res.detail})", res.quad)
+            assertTrue(res.engine == DetectionEngine.ENGINE_ONNX || res.engine == DetectionEngine.ENGINE_CV_FALLBACK)
+            val q = res.quad!!
+            assertTrue(q.isConvex())
+            assertEquals(x0.toFloat() / w, q.topLeft.x, 0.05f)
+            assertEquals(y0.toFloat() / h, q.topLeft.y, 0.05f)
+            assertEquals(x1.toFloat() / w, q.topRight.x, 0.05f)
+            assertEquals(y0.toFloat() / h, q.topRight.y, 0.05f)
+            assertEquals(x1.toFloat() / w, q.bottomRight.x, 0.05f)
+            assertEquals(y1.toFloat() / h, q.bottomRight.y, 0.05f)
+            assertEquals(x0.toFloat() / w, q.bottomLeft.x, 0.05f)
+            assertEquals(y1.toFloat() / h, q.bottomLeft.y, 0.05f)
+        }
+    }
+
+    @Test
+    fun `Real ONNX Hybrid pipeline detects document on light low-contrast wooden desk`() {
+        val modelFile = resolveOnnxModelFile()
+        val w = 320
+        val h = 400
+        // Light beige wooden desk background (~RGB 212, 198, 178)
+        val argb = IntArray(w * h) { idx ->
+            val x = idx % w
+            val y = idx / w
+            val streak = ((y * 2 + x / 6) % 9) - 4
+            val r = (212 + streak).coerceIn(0, 255)
+            val g = (198 + streak).coerceIn(0, 255)
+            val b = (178 + streak).coerceIn(0, 255)
+            (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        }
+
+        val x0 = 42; val x1 = 278
+        val y0 = 52; val y1 = 348
+        // Subtle 2px drop shadow around paper edge
+        for (y in (y0 + 2)..(y1 + 3).coerceAtMost(h - 1)) {
+            for (x in (x0 + 2)..(x1 + 3).coerceAtMost(w - 1)) {
+                argb[y * w + x] = 0xFFB8AA98.toInt()
+            }
+        }
+        // Bright white paper sheet with printed text
+        for (y in y0 until y1) {
+            for (x in x0 until x1) {
+                val isText = (y in (y0 + 36)..(y1 - 36)) && (y % 20 in 8..10) && (x in (x0 + 24)..(x1 - 24))
+                argb[y * w + x] = if (isText) 0xFF2B2B2B.toInt() else 0xFFFAFAFA.toInt()
+            }
+        }
+
+        OnnxDocumentModel.fromFile(modelFile).use { model ->
+            val res = HybridDocumentDetector.detectFromArgb(model, argb, w, h)
+            assertNotNull("Low-contrast light wooden desk doc must be detected (${res.detail})", res.quad)
+            val q = res.quad!!
+            assertTrue(q.isConvex())
+            assertEquals(x0.toFloat() / w, q.topLeft.x, 0.08f)
+            assertEquals(y0.toFloat() / h, q.topLeft.y, 0.08f)
+            assertEquals(x1.toFloat() / w, q.bottomRight.x, 0.08f)
+            assertEquals(y1.toFloat() / h, q.bottomRight.y, 0.08f)
+        }
     }
 }

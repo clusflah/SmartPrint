@@ -34,6 +34,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -60,6 +61,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
@@ -68,7 +70,9 @@ import androidx.compose.ui.unit.dp
 import com.smartprint.app.model.DocumentQuad
 import com.smartprint.app.model.NormalizedPoint
 import com.smartprint.app.model.ScannedPage
+import com.smartprint.app.scanner.DetectionEngine
 import com.smartprint.app.scanner.DocumentRectifier
+import com.smartprint.app.scanner.HybridDocumentDetector
 import com.smartprint.app.scanner.ScanDocumentExporter
 import com.smartprint.app.ui.theme.BrandIndigo
 import kotlinx.coroutines.Dispatchers
@@ -93,7 +97,7 @@ private enum class DragTarget {
 /**
  * Interactive 4-corner perspective crop & straightening editor with edge-midpoint handles,
  * upright rotation display matching [page.rotationDeg], reversible quad coordinate mapping,
- * and a live zoom magnifying loupe.
+ * hybrid AI (DocAligner ONNX) + CV fallback detection, and a live zoom magnifying loupe.
  */
 @Composable
 fun DocumentCropScreen(
@@ -104,6 +108,7 @@ fun DocumentCropScreen(
     onCancel: () -> Unit,
     onApply: (DocumentQuad?) -> Unit
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val displayRot = ((page.rotationDeg % 360) + 360) % 360
@@ -141,12 +146,12 @@ fun DocumentCropScreen(
 
             if (orig != null && page.cropQuad == null && page.autoDetectedQuad == null) {
                 isDetecting = true
-                val detectedOrig = withContext(Dispatchers.Default) {
-                    DocumentRectifier.detectDocumentQuad(orig)
+                val detection = withContext(Dispatchers.Default) {
+                    HybridDocumentDetector.detectDocumentQuad(context, orig)
                 }
                 isDetecting = false
-                if (detectedOrig != null) {
-                    quad = DocumentRectifier.rotateQuad(detectedOrig, displayRot)
+                if (detection.quad != null) {
+                    quad = DocumentRectifier.rotateQuad(detection.quad, displayRot)
                 }
             }
         }
@@ -539,7 +544,7 @@ fun DocumentCropScreen(
                                 text = if (isApplying) {
                                     if (isEnglish) "Rectifying document..." else "正在透视矫正裁剪..."
                                 } else {
-                                    if (isEnglish) "Detecting page edges..." else "正在智能识别文档边缘..."
+                                    if (isEnglish) "Detecting page edges..." else "正在 AI 智能识别文档边缘..."
                                 },
                                 color = Color.White,
                                 style = MaterialTheme.typography.bodySmall
@@ -571,17 +576,32 @@ fun DocumentCropScreen(
                                 val orig = originalBmp ?: return@TextButton
                                 scope.launch {
                                     isDetecting = true
-                                    val detectedOrig = withContext(Dispatchers.Default) {
-                                        DocumentRectifier.detectDocumentQuad(orig)
+                                    val detection = withContext(Dispatchers.Default) {
+                                        HybridDocumentDetector.detectDocumentQuad(context, orig)
                                     }
                                     isDetecting = false
-                                    if (detectedOrig != null) {
-                                        quad = DocumentRectifier.rotateQuad(detectedOrig, displayRot)
+                                    if (detection.quad != null) {
+                                        quad = DocumentRectifier.rotateQuad(detection.quad, displayRot)
+                                        val msg = when (detection.engine) {
+                                            DetectionEngine.ENGINE_ONNX ->
+                                                if (isEnglish) "AI detected page borders (${detection.inferenceMs}ms)"
+                                                else "AI 已精准识别纸张边缘 (${detection.inferenceMs}ms)"
+                                            DetectionEngine.ENGINE_CV_FALLBACK ->
+                                                if (isEnglish) "Detected page borders (CV fallback)"
+                                                else "已识别纸张边缘（传统视觉兜底）"
+                                            DetectionEngine.NONE -> null
+                                        }
+                                        if (msg != null) {
+                                            snackbarHostState.currentSnackbarData?.dismiss()
+                                            snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Short)
+                                        }
                                     } else {
                                         quad = DocumentQuad.defaultInset(0.02f)
+                                        snackbarHostState.currentSnackbarData?.dismiss()
                                         snackbarHostState.showSnackbar(
-                                            if (isEnglish) "Page already fills frame or low contrast — adjust corners if needed"
-                                            else "页面已接近全画幅或背景对比度较低，已放置贴边参考框"
+                                            message = if (isEnglish) "Page already fills frame or low contrast — adjust corners if needed"
+                                            else "页面已接近全画幅或背景对比度较低，已放置贴边参考框",
+                                            duration = SnackbarDuration.Short
                                         )
                                     }
                                 }
