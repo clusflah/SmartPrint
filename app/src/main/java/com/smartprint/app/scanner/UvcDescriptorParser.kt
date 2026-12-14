@@ -45,7 +45,12 @@ object UvcDescriptorParser {
     ) {
         fun pickBestDocumentFrame(): UvcFrameOption? {
             if (mjpegFrames.isEmpty()) return null
-            // Prefer high-res crisp document capture <= 2592x1944 (5MP) for smooth live preview + sharp text
+            // Prefer 1080p (1920x1080) first for optimal balance of text clarity and USB OTG stability
+            val fhd = mjpegFrames
+                .filter { it.width in 1280..1920 && it.height in 720..1080 }
+                .maxByOrNull { it.pixels }
+            if (fhd != null) return fhd
+
             val ideal = mjpegFrames
                 .filter { it.width in 1280..2592 && it.height in 720..2048 }
                 .maxByOrNull { it.pixels }
@@ -58,7 +63,9 @@ object UvcDescriptorParser {
             val isos = streamingAlts.filter { !it.isBulk && it.maxPacketSize > 0 }
                 .sortedBy { it.maxPacketSize }
             if (isos.isEmpty()) return null
-            if (maxPayloadTransferSize <= 0) return isos.last()
+            if (maxPayloadTransferSize <= 0) {
+                return isos.lastOrNull { it.maxPacketSize <= 2048 } ?: isos[isos.size / 2]
+            }
             return isos.firstOrNull { it.maxPacketSize >= maxPayloadTransferSize } ?: isos.last()
         }
     }

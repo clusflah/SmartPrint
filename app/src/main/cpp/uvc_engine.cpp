@@ -8,6 +8,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #define LOG_TAG "SmartPrintUVC"
@@ -16,6 +20,7 @@
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 static std::atomic<bool> g_running{false};
+static std::atomic<uint64_t> g_stream_epoch{0};
 
 // Standard MJPEG Huffman Table (ISO/IEC 10918-1 Annex K) injected when UVC camera omits DHT
 static const uint8_t kMjpegDht[] = {
@@ -50,36 +55,84 @@ static const uint8_t kMjpegDht[] = {
     0xF9, 0xFA
 };
 
+// Verify JPEG SOI (FF D8) and EOI (FF D9), tolerating up to 512 trailing alignment/padding bytes
+// (some Sonix UVC controllers pad MJPEG payloads with 0x00/0xFF to DMA boundaries)
+static bool isCompleteJpegFrame(const std::vector<uint8_t>& buf, size_t& trimmedSizeOut) {
+    if (buf.size() < 256) return false;
+    if (buf[0] != 0xFF || buf[1] != 0xD8) return false;
+
+    const size_t minSearchPos = (buf.size() > 514) ? (buf.size() - 514) : 2;
+    for (size_t pos = buf.size() - 1; pos > minSearchPos; --pos) {
+        if (buf[pos] == 0xD9 && buf[pos - 1] == 0xFF) {
+            trimmedSizeOut = pos + 1;
+            return true;
+        }
+        // Only skip trailing 0x00/0xFF padding bytes past EOI
+        if (buf[pos] != 0x00 && buf[pos] != 0xFF) {
+            break;
+        }
+    }
+    return false;
+}
+
+// Parse JPEG marker segments cleanly by segment length to locate DHT (FF C4) and SOS (FF DA)
+static void scanJpegHeaders(
+    const uint8_t* data,
+    size_t len,
+    bool& hasDhtOut,
+    size_t& sosOffsetOut
+) {
+    hasDhtOut = false;
+    sosOffsetOut = 0;
+    size_t i = 2;
+    while (i + 1 < len) {
+        if (data[i] != 0xFF) {
+            ++i;
+            continue;
+        }
+        while (i + 1 < len && data[i + 1] == 0xFF) {
+            ++i;
+        }
+        if (i + 1 >= len) break;
+
+        uint8_t marker = data[i + 1];
+        if (marker == 0x00) {
+            i += 2;
+            continue;
+        }
+        if (marker == 0xC4) {
+            hasDhtOut = true;
+            break;
+        }
+        if (marker == 0xDA) {
+            sosOffsetOut = i;
+            break;
+        }
+        if (marker == 0xD8 || marker == 0xD9 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) {
+            i += 2;
+            continue;
+        }
+        if (i + 3 >= len) break;
+        uint16_t segLen = (static_cast<uint16_t>(data[i + 2]) << 8) | data[i + 3];
+        if (segLen < 2 || i + 2 + segLen > len) break;
+        i += 2 + segLen;
+    }
+}
+
 static void emitCompleteMjpeg(
     JNIEnv* env,
     jobject callbackObj,
     jmethodID onFrameMethod,
-    const std::vector<uint8_t>& rawFrame
+    const std::vector<uint8_t>& rawFrame,
+    size_t validLen
 ) {
-    if (rawFrame.size() < 256) return;
-    // Validate JPEG SOI marker (FF D8)
-    if (rawFrame[0] != 0xFF || rawFrame[1] != 0xD8) return;
-
-    // Check if DHT (FF C4) already exists; if not, inject kMjpegDht before SOS (FF DA)
     bool hasDht = false;
     size_t sosOffset = 0;
-    for (size_t i = 2; i + 1 < rawFrame.size(); ++i) {
-        if (rawFrame[i] == 0xFF) {
-            uint8_t marker = rawFrame[i + 1];
-            if (marker == 0xC4) {
-                hasDht = true;
-                break;
-            }
-            if (marker == 0xDA) {
-                sosOffset = i;
-                break;
-            }
-        }
-    }
+    scanJpegHeaders(rawFrame.data(), validLen, hasDht, sosOffset);
 
     jbyteArray jFrame = nullptr;
     if (!hasDht && sosOffset > 2) {
-        size_t totalSize = rawFrame.size() + sizeof(kMjpegDht);
+        size_t totalSize = validLen + sizeof(kMjpegDht);
         jFrame = env->NewByteArray(static_cast<jsize>(totalSize));
         if (!jFrame) return;
         env->SetByteArrayRegion(jFrame, 0, static_cast<jsize>(sosOffset), reinterpret_cast<const jbyte*>(rawFrame.data()));
@@ -87,13 +140,13 @@ static void emitCompleteMjpeg(
         env->SetByteArrayRegion(
             jFrame,
             static_cast<jsize>(sosOffset + sizeof(kMjpegDht)),
-            static_cast<jsize>(rawFrame.size() - sosOffset),
+            static_cast<jsize>(validLen - sosOffset),
             reinterpret_cast<const jbyte*>(rawFrame.data() + sosOffset)
         );
     } else {
-        jFrame = env->NewByteArray(static_cast<jsize>(rawFrame.size()));
+        jFrame = env->NewByteArray(static_cast<jsize>(validLen));
         if (!jFrame) return;
-        env->SetByteArrayRegion(jFrame, 0, static_cast<jsize>(rawFrame.size()), reinterpret_cast<const jbyte*>(rawFrame.data()));
+        env->SetByteArrayRegion(jFrame, 0, static_cast<jsize>(validLen), reinterpret_cast<const jbyte*>(rawFrame.data()));
     }
 
     env->CallVoidMethod(callbackObj, onFrameMethod, jFrame);
@@ -125,6 +178,7 @@ Java_com_smartprint_app_scanner_UvcNativeBridge_nativeSetInterface(
 extern "C" JNIEXPORT void JNICALL
 Java_com_smartprint_app_scanner_UvcNativeBridge_nativeStopIsoStream(JNIEnv*, jobject) {
     g_running.store(false);
+    g_stream_epoch.fetch_add(1);
 }
 
 extern "C" JNIEXPORT jint JNICALL
@@ -142,11 +196,27 @@ Java_com_smartprint_app_scanner_UvcNativeBridge_nativeStartIsoStream(
         return -EINVAL;
     }
 
+    JavaVM* jvm = nullptr;
+    if (env->GetJavaVM(&jvm) != JNI_OK || jvm == nullptr) {
+        return -EINVAL;
+    }
+
     jclass cbClass = env->GetObjectClass(callbackObj);
     jmethodID onFrameMethod = env->GetMethodID(cbClass, "onMjpegFrame", "([B)V");
+    jmethodID onHealthMethod = env->GetMethodID(cbClass, "onStreamHealth", "(III)V");
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+    }
+    env->DeleteLocalRef(cbClass);
+
     if (!onFrameMethod) {
         LOGE("Missing onMjpegFrame([B)V callback method");
         return -EINVAL;
+    }
+
+    jobject globalCb = env->NewGlobalRef(callbackObj);
+    if (!globalCb) {
+        return -ENOMEM;
     }
 
     // Select active Isochronous alternate setting
@@ -156,10 +226,11 @@ Java_com_smartprint_app_scanner_UvcNativeBridge_nativeStartIsoStream(
     if (ioctl(fd, USBDEVFS_SETINTERFACE, &setintf) < 0) {
         int err = errno;
         LOGE("Failed to set altSetting=%d on intf=%d: errno=%d", altSetting, interfaceNumber, err);
+        env->DeleteGlobalRef(globalCb);
         return -err;
     }
 
-    constexpr int kNumUrbs = 8;
+    constexpr int kNumUrbs = 16;
     constexpr int kPacketsPerUrb = 32;
     const size_t urbBufSize = static_cast<size_t>(maxPacketSize) * kPacketsPerUrb;
 
@@ -178,6 +249,11 @@ Java_com_smartprint_app_scanner_UvcNativeBridge_nativeStartIsoStream(
         slots[i].buffer = static_cast<uint8_t*>(std::malloc(urbBufSize));
         if (!slots[i].urb || !slots[i].buffer) {
             LOGE("OOM allocating UVC ISO URBs");
+            for (auto& s : slots) {
+                std::free(s.buffer);
+                std::free(s.urb);
+            }
+            env->DeleteGlobalRef(globalCb);
             return -ENOMEM;
         }
         auto* u = slots[i].urb;
@@ -193,9 +269,10 @@ Java_com_smartprint_app_scanner_UvcNativeBridge_nativeStartIsoStream(
         }
     }
 
+    const uint64_t myEpoch = g_stream_epoch.fetch_add(1) + 1;
     g_running.store(true);
 
-    // Submit initial URB ring
+    // Submit initial URB ring (16 * 32 microframes = 64 ms kernel buffer)
     int submitted = 0;
     for (int i = 0; i < kNumUrbs; ++i) {
         if (ioctl(fd, USBDEVFS_SUBMITURB, slots[i].urb) == 0) {
@@ -206,6 +283,8 @@ Java_com_smartprint_app_scanner_UvcNativeBridge_nativeStartIsoStream(
             break;
         }
     }
+    LOGI("UVC ISO ring initialized: submitted=%d/%d pktsPerUrb=%d maxPkt=%d urbBuf=%zu",
+         submitted, kNumUrbs, kPacketsPerUrb, maxPacketSize, urbBufSize);
 
     if (submitted == 0) {
         g_running.store(false);
@@ -213,8 +292,59 @@ Java_com_smartprint_app_scanner_UvcNativeBridge_nativeStartIsoStream(
             std::free(s.buffer);
             std::free(s.urb);
         }
+        env->DeleteGlobalRef(globalCb);
         return -EIO;
     }
+
+    // Single-slot overwrite queue for zero-backpressure JNI delivery
+    std::mutex queueMutex;
+    std::condition_variable queueCv;
+    std::vector<uint8_t> pendingFrame;
+    size_t pendingValidLen = 0;
+    bool hasPendingFrame = false;
+    bool dispatchStop = false;
+
+    std::thread dispatchThread([&]() {
+        JNIEnv* tEnv = nullptr;
+        if (jvm->AttachCurrentThread(&tEnv, nullptr) != JNI_OK || tEnv == nullptr) {
+            LOGE("Failed to AttachCurrentThread for UVC dispatch");
+            return;
+        }
+        std::vector<uint8_t> localFrame;
+        while (true) {
+            size_t localValidLen = 0;
+            {
+                std::unique_lock<std::mutex> lock(queueMutex);
+                queueCv.wait(lock, [&]() { return hasPendingFrame || dispatchStop; });
+                if (dispatchStop && !hasPendingFrame) break;
+                localFrame.swap(pendingFrame);
+                localValidLen = pendingValidLen;
+                hasPendingFrame = false;
+            }
+            if (localValidLen > 0) {
+                emitCompleteMjpeg(tEnv, globalCb, onFrameMethod, localFrame, localValidLen);
+            }
+        }
+        jvm->DetachCurrentThread();
+    });
+
+    auto enqueueFrameIfComplete = [&](std::vector<uint8_t>& buf, uint64_t& completeCnt, uint64_t& incompleteCnt) {
+        size_t validLen = 0;
+        if (!isCompleteJpegFrame(buf, validLen)) {
+            if (buf.size() >= 64) {
+                incompleteCnt++;
+            }
+            return;
+        }
+        completeCnt++;
+        {
+            std::lock_guard<std::mutex> lock(queueMutex);
+            pendingFrame.swap(buf);
+            pendingValidLen = validLen;
+            hasPendingFrame = true;
+        }
+        queueCv.notify_one();
+    };
 
     std::vector<uint8_t> frameBuf;
     frameBuf.reserve(512 * 1024);
@@ -222,93 +352,152 @@ Java_com_smartprint_app_scanner_UvcNativeBridge_nativeStartIsoStream(
     bool frameError = false;
     constexpr size_t kMaxFrameBytes = 6 * 1024 * 1024;
 
+    uint64_t completeFrames = 0;
+    uint64_t incompleteFrames = 0;
+    uint64_t dropPkts = 0;
+    uint64_t errPkts = 0;
+    int lastDropStatus = 0;
+    auto lastStatTime = std::chrono::steady_clock::now();
+
     struct pollfd pfd{};
     pfd.fd = fd;
     pfd.events = POLLOUT; // usbdevfs signals completed URBs via POLLOUT
 
-    while (g_running.load()) {
+    while (g_running.load() && g_stream_epoch.load() == myEpoch) {
         int pr = poll(&pfd, 1, 200);
         if (pr < 0) {
             if (errno == EINTR) continue;
             break;
         }
-        if (pr == 0) continue;
-
-        while (g_running.load()) {
-            struct usbdevfs_urb* reaped = nullptr;
-            if (ioctl(fd, USBDEVFS_REAPURBNDELAY, &reaped) < 0) {
-                if (errno == EAGAIN) break;
-                if (errno == ENODEV || errno == ESHUTDOWN) {
-                    g_running.store(false);
+        if (pr > 0) {
+            while (g_running.load() && g_stream_epoch.load() == myEpoch) {
+                struct usbdevfs_urb* reaped = nullptr;
+                if (ioctl(fd, USBDEVFS_REAPURBNDELAY, &reaped) < 0) {
+                    if (errno == EAGAIN) break;
+                    if (errno == ENODEV || errno == ESHUTDOWN) {
+                        g_running.store(false);
+                        break;
+                    }
                     break;
                 }
-                break;
-            }
-            if (!reaped) break;
+                if (!reaped) break;
 
-            auto slotIdx = static_cast<int>(reinterpret_cast<uintptr_t>(reaped->usercontext));
-            if (slotIdx < 0 || slotIdx >= kNumUrbs) continue;
-            slots[slotIdx].active = false;
+                auto slotIdx = static_cast<int>(reinterpret_cast<uintptr_t>(reaped->usercontext));
+                if (slotIdx < 0 || slotIdx >= kNumUrbs) continue;
+                slots[slotIdx].active = false;
 
-            const uint8_t* base = slots[slotIdx].buffer;
-            for (int p = 0; p < reaped->number_of_packets; ++p) {
-                const auto& desc = reaped->iso_frame_desc[p];
-                if (desc.status != 0 || desc.actual_length < 2) continue;
-
-                const uint8_t* pkt = base + static_cast<size_t>(p) * maxPacketSize;
-                uint8_t hdrLen = pkt[0];
-                uint8_t hdrFlags = pkt[1];
-                if (hdrLen < 2 || hdrLen > desc.actual_length) continue;
-
-                int fid = hdrFlags & 0x01;
-                bool eof = (hdrFlags & 0x02) != 0;
-                bool err = (hdrFlags & 0x40) != 0;
-
-                if (lastFid != -1 && fid != lastFid) {
-                    // Frame ID toggled -> flush previous frame if valid
-                    if (!frameError && !frameBuf.empty()) {
-                        emitCompleteMjpeg(env, callbackObj, onFrameMethod, frameBuf);
-                    }
-                    frameBuf.clear();
-                    frameError = false;
-                }
-                lastFid = fid;
-
-                if (err) {
-                    frameError = true;
-                    continue;
-                }
-
-                uint32_t payloadLen = desc.actual_length - hdrLen;
-                if (!frameError && payloadLen > 0) {
-                    if (frameBuf.size() + payloadLen <= kMaxFrameBytes) {
-                        frameBuf.insert(frameBuf.end(), pkt + hdrLen, pkt + hdrLen + payloadLen);
-                    } else {
+                const uint8_t* base = slots[slotIdx].buffer;
+                for (int p = 0; p < reaped->number_of_packets; ++p) {
+                    const auto& desc = reaped->iso_frame_desc[p];
+                    if (desc.status != 0) {
+                        dropPkts++;
+                        lastDropStatus = desc.status;
                         frameError = true;
+                        continue;
+                    }
+                    if (desc.actual_length < 2) continue;
+
+                    const uint8_t* pkt = base + static_cast<size_t>(p) * maxPacketSize;
+                    uint8_t hdrLen = pkt[0];
+                    uint8_t hdrFlags = pkt[1];
+                    if (hdrLen < 2 || hdrLen > desc.actual_length) {
+                        errPkts++;
+                        continue;
+                    }
+
+                    int fid = hdrFlags & 0x01;
+                    bool eof = (hdrFlags & 0x02) != 0;
+                    bool err = (hdrFlags & 0x40) != 0;
+
+                    if (lastFid != -1 && fid != lastFid) {
+                        if (!frameError && !frameBuf.empty()) {
+                            enqueueFrameIfComplete(frameBuf, completeFrames, incompleteFrames);
+                        } else if (frameError && !frameBuf.empty()) {
+                            incompleteFrames++;
+                        }
+                        frameBuf.clear();
+                        frameBuf.reserve(512 * 1024);
+                        frameError = false;
+                    }
+                    lastFid = fid;
+
+                    if (err) {
+                        errPkts++;
+                        frameError = true;
+                        continue;
+                    }
+
+                    uint32_t payloadLen = desc.actual_length - hdrLen;
+                    if (!frameError && payloadLen > 0) {
+                        if (frameBuf.size() + payloadLen <= kMaxFrameBytes) {
+                            frameBuf.insert(frameBuf.end(), pkt + hdrLen, pkt + hdrLen + payloadLen);
+                        } else {
+                            frameError = true;
+                        }
+                    }
+
+                    if (eof) {
+                        if (!frameError && !frameBuf.empty()) {
+                            enqueueFrameIfComplete(frameBuf, completeFrames, incompleteFrames);
+                        } else if (frameError && !frameBuf.empty()) {
+                            incompleteFrames++;
+                        }
+                        frameBuf.clear();
+                        frameBuf.reserve(512 * 1024);
+                        frameError = false;
                     }
                 }
 
-                if (eof) {
-                    if (!frameError && !frameBuf.empty()) {
-                        emitCompleteMjpeg(env, callbackObj, onFrameMethod, frameBuf);
+                // Re-submit URB immediately to prevent ring starvation
+                if (g_running.load() && g_stream_epoch.load() == myEpoch) {
+                    for (int p = 0; p < kPacketsPerUrb; ++p) {
+                        reaped->iso_frame_desc[p].length = static_cast<unsigned int>(maxPacketSize);
+                        reaped->iso_frame_desc[p].actual_length = 0;
+                        reaped->iso_frame_desc[p].status = 0;
                     }
-                    frameBuf.clear();
-                    frameError = false;
-                }
-            }
-
-            // Re-submit URB if still streaming
-            if (g_running.load()) {
-                for (int p = 0; p < kPacketsPerUrb; ++p) {
-                    reaped->iso_frame_desc[p].length = static_cast<unsigned int>(maxPacketSize);
-                    reaped->iso_frame_desc[p].actual_length = 0;
-                    reaped->iso_frame_desc[p].status = 0;
-                }
-                if (ioctl(fd, USBDEVFS_SUBMITURB, reaped) == 0) {
-                    slots[slotIdx].active = true;
+                    if (ioctl(fd, USBDEVFS_SUBMITURB, reaped) == 0) {
+                        slots[slotIdx].active = true;
+                    }
                 }
             }
         }
+
+        auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - lastStatTime).count() >= 2000) {
+            LOGI("UVC stats (2s): complete=%llu incomplete=%llu dropPkts=%llu errPkts=%llu lastDropStatus=%d",
+                 static_cast<unsigned long long>(completeFrames),
+                 static_cast<unsigned long long>(incompleteFrames),
+                 static_cast<unsigned long long>(dropPkts),
+                 static_cast<unsigned long long>(errPkts),
+                 lastDropStatus);
+            if (onHealthMethod) {
+                env->CallVoidMethod(
+                    globalCb,
+                    onHealthMethod,
+                    static_cast<jint>(completeFrames),
+                    static_cast<jint>(incompleteFrames),
+                    static_cast<jint>(dropPkts)
+                );
+                if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
+                }
+            }
+            completeFrames = 0;
+            incompleteFrames = 0;
+            dropPkts = 0;
+            errPkts = 0;
+            lastDropStatus = 0;
+            lastStatTime = now;
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(queueMutex);
+        dispatchStop = true;
+    }
+    queueCv.notify_one();
+    if (dispatchThread.joinable()) {
+        dispatchThread.join();
     }
 
     // Discard & reap remaining active URBs cleanly
@@ -331,5 +520,6 @@ Java_com_smartprint_app_scanner_UvcNativeBridge_nativeStartIsoStream(
         std::free(s.urb);
     }
 
+    env->DeleteGlobalRef(globalCb);
     return 0;
 }

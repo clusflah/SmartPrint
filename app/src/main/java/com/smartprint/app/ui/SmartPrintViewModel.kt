@@ -25,6 +25,8 @@ import com.smartprint.app.scanner.DiscoveredDocCamera
 import com.smartprint.app.scanner.UvcAuthRequestResult
 import com.smartprint.app.scanner.UvcDescriptorParser
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -32,6 +34,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -62,6 +65,7 @@ data class PrintUiState(
     val docCameraActiveFrame: UvcDescriptorParser.UvcFrameOption? = null,
     val docCameraRotationDeg: Int = 0,
     val docCameraError: String? = null,
+    val docCameraHealthWarning: String? = null,
     val docCameraFps: Int = 0,
     // Offline OCR state
     val isRunningOcr: Boolean = false,
@@ -91,6 +95,8 @@ class SmartPrintViewModel(application: Application) : AndroidViewModel(applicati
     private var fpsCounter = 0
     private var lastFpsWindowMs = System.currentTimeMillis()
     private var pendingAuthDocCameraId: Int? = null
+    private var docCameraDecodeJob: Job? = null
+    private var docCameraFrameChannel: Channel<ByteArray>? = null
 
     private val _requestCameraPermissionTrigger = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     val requestCameraPermissionTrigger: SharedFlow<Unit> = _requestCameraPermissionTrigger.asSharedFlow()
@@ -488,16 +494,27 @@ class SmartPrintViewModel(application: Application) : AndroidViewModel(applicati
             return
         }
 
-        val chosenFrame = desiredFrame ?: cam.supportedResolutions
-            .filter { it.width in 1280..2592 }
-            .maxByOrNull { it.pixels }
+        val chosenFrame = desiredFrame
+            ?: cam.supportedResolutions
+                .filter { it.width in 1280..1920 && it.height in 720..1080 }
+                .maxByOrNull { it.pixels }
+            ?: cam.supportedResolutions
+                .filter { it.width in 1280..2592 }
+                .maxByOrNull { it.pixels }
             ?: cam.supportedResolutions.firstOrNull()
+
+        docCameraDecodeJob?.cancel()
+        docCameraFrameChannel?.close()
+
+        val frameChannel = Channel<ByteArray>(Channel.CONFLATED)
+        docCameraFrameChannel = frameChannel
 
         _uiState.update {
             it.copy(
                 isDocCameraOpen = true,
                 docCameraActiveFrame = chosenFrame,
                 docCameraError = null,
+                docCameraHealthWarning = null,
                 docCameraFps = 0
             )
         }
@@ -505,32 +522,45 @@ class SmartPrintViewModel(application: Application) : AndroidViewModel(applicati
         fpsCounter = 0
         lastFpsWindowMs = System.currentTimeMillis()
 
+        docCameraDecodeJob = viewModelScope.launch(Dispatchers.Default) {
+            val opts = BitmapFactory.Options().apply {
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+            for (jpegBytes in frameChannel) {
+                if (!isActive) break
+                val decoded = runCatching {
+                    BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, opts)
+                }.getOrNull() ?: continue
+
+                fpsCounter++
+                val now = System.currentTimeMillis()
+                var fpsOut = _uiState.value.docCameraFps
+                if (now - lastFpsWindowMs >= 1000L) {
+                    fpsOut = fpsCounter
+                    fpsCounter = 0
+                    lastFpsWindowMs = now
+                }
+                _uiState.update { st ->
+                    st.copy(
+                        docCameraPreviewBitmap = decoded,
+                        docCameraError = null,
+                        docCameraFps = fpsOut
+                    )
+                }
+            }
+        }
+
         pipeline.uvcCameraEngine.startStreaming(
             device = usbDevice,
             desiredFrame = chosenFrame,
             onFrame = { jpegBytes ->
-                val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.RGB_565 }
-                val decoded = runCatching { BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, opts) }.getOrNull()
-                if (decoded != null) {
-                    fpsCounter++
-                    val now = System.currentTimeMillis()
-                    var fpsOut = _uiState.value.docCameraFps
-                    if (now - lastFpsWindowMs >= 1000L) {
-                        fpsOut = fpsCounter
-                        fpsCounter = 0
-                        lastFpsWindowMs = now
-                    }
-                    _uiState.update { st ->
-                        st.copy(
-                            docCameraPreviewBitmap = decoded,
-                            docCameraError = null,
-                            docCameraFps = fpsOut
-                        )
-                    }
-                }
+                frameChannel.trySend(jpegBytes)
             },
             onError = { msg ->
                 _uiState.update { it.copy(docCameraError = msg) }
+            },
+            onHealthWarning = { warning ->
+                _uiState.update { it.copy(docCameraHealthWarning = warning) }
             }
         )
     }
@@ -590,12 +620,17 @@ class SmartPrintViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun closeDocCamera() {
+        docCameraDecodeJob?.cancel()
+        docCameraDecodeJob = null
+        docCameraFrameChannel?.close()
+        docCameraFrameChannel = null
         pipeline.uvcCameraEngine.stopStreaming()
         _uiState.update {
             it.copy(
                 isDocCameraOpen = false,
                 docCameraPreviewBitmap = null,
                 docCameraError = null,
+                docCameraHealthWarning = null,
                 docCameraFps = 0
             )
         }
@@ -955,6 +990,8 @@ class SmartPrintViewModel(application: Application) : AndroidViewModel(applicati
 
     override fun onCleared() {
         super.onCleared()
+        docCameraDecodeJob?.cancel()
+        docCameraFrameChannel?.close()
         pipeline.uvcCameraEngine.stopStreaming()
         _uiState.value.previewBitmap?.recycle()
     }

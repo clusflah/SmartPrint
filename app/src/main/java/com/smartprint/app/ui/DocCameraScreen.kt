@@ -186,6 +186,28 @@ fun DocCameraScreen(
                     )
                 }
             }
+
+            val healthWarning = uiState.docCameraHealthWarning
+            if (healthWarning != null && err == null) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color(0xCC7C2D12),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(
+                            top = if (autoTimerEnabled) 56.dp else 12.dp,
+                            start = 16.dp,
+                            end = 16.dp
+                        )
+                ) {
+                    Text(
+                        text = healthWarning,
+                        color = Color(0xFFFED7AA),
+                        style = MaterialTheme.typography.labelMedium,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                    )
+                }
+            }
         }
 
         // Top Bar: Device Name, FPS, Resolution Picker
@@ -236,7 +258,7 @@ fun DocCameraScreen(
                 }
             }
 
-            val resolutions = camera?.supportedResolutions.orEmpty().take(6)
+            val resolutions = camera?.supportedResolutions.orEmpty().take(10)
             if (resolutions.size > 1) {
                 Row(
                     modifier = Modifier

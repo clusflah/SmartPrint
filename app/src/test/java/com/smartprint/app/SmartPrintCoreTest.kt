@@ -377,22 +377,71 @@ class SmartPrintCoreTest {
 
     @Test
     fun `UvcCameraEngine injects MJPEG DHT before SOS only when missing`() {
-        // Minimal MJPEG frame without DHT: SOI (FF D8) + SOF0 marker placeholder + SOS (FF DA) + payload + EOI (FF D9)
+        // Minimal MJPEG frame without DHT, including a decoy FF DA sequence inside APP0 payload
         val noDht = byteArrayOf(
             0xFF.toByte(), 0xD8.toByte(),
-            0xFF.toByte(), 0xE0.toByte(), 0x00, 0x02,
+            0xFF.toByte(), 0xE0.toByte(), 0x00, 0x06, 0xFF.toByte(), 0xDA.toByte(), 0x01, 0x02,
             0xFF.toByte(), 0xDA.toByte(), 0x00, 0x02, 0x11, 0x22,
             0xFF.toByte(), 0xD9.toByte()
         )
         val patched = UvcCameraEngine.injectMjpegDhtIfNeeded(noDht)
         assertTrue(patched.size > noDht.size)
-        // DHT marker (FF C4) must be inserted right at original SOS offset (index 6)
-        assertEquals(0xFF.toByte(), patched[6])
-        assertEquals(0xC4.toByte(), patched[7])
+        // DHT marker (FF C4) must be inserted right at the real SOS offset (index 10), skipping decoy in APP0
+        assertEquals(0xFF.toByte(), patched[10])
+        assertEquals(0xC4.toByte(), patched[11])
 
         // Re-running on already-patched frame should be a no-op
         val secondPass = UvcCameraEngine.injectMjpegDhtIfNeeded(patched)
         assertEquals(patched.size, secondPass.size)
+    }
+
+    @Test
+    fun `UvcCameraEngine trimCompleteJpegOrNull rejects truncated frames and trims trailing padding`() {
+        val truncated = ByteArray(512) { 0x11 }.apply {
+            this[0] = 0xFF.toByte()
+            this[1] = 0xD8.toByte()
+        }
+        assertEquals(null, UvcCameraEngine.trimCompleteJpegOrNull(truncated))
+
+        val paddedValid = ByteArray(512) { 0x22 }.apply {
+            this[0] = 0xFF.toByte()
+            this[1] = 0xD8.toByte()
+            this[440] = 0xFF.toByte()
+            this[441] = 0xD9.toByte()
+            for (i in 442 until size) this[i] = 0x00
+        }
+        val trimmed = UvcCameraEngine.trimCompleteJpegOrNull(paddedValid)
+        assertNotNull(trimmed)
+        assertEquals(442, trimmed!!.size)
+        assertEquals(0xFF.toByte(), trimmed[440])
+        assertEquals(0xD9.toByte(), trimmed[441])
+    }
+
+    @Test
+    fun `UvcDescriptorParser prefers 1080p default frame and safe alt on zero maxPayload`() {
+        val cfg = UvcDescriptorParser.UvcConfig(
+            controlInterfaceNumber = 0,
+            streamingInterfaceNumber = 1,
+            mjpegFrames = listOf(
+                UvcDescriptorParser.UvcFrameOption(1, 1, 2592, 1944, 666666),
+                UvcDescriptorParser.UvcFrameOption(1, 2, 1920, 1080, 333333),
+                UvcDescriptorParser.UvcFrameOption(1, 3, 1280, 720, 333333)
+            ),
+            streamingAlts = listOf(
+                UvcDescriptorParser.UvcStreamingAlt(1, 1, 0x81, 512, false),
+                UvcDescriptorParser.UvcStreamingAlt(1, 2, 0x81, 1024, false),
+                UvcDescriptorParser.UvcStreamingAlt(1, 3, 0x81, 2048, false),
+                UvcDescriptorParser.UvcStreamingAlt(1, 4, 0x81, 3072, false)
+            )
+        )
+        val best = cfg.pickBestDocumentFrame()
+        assertNotNull(best)
+        assertEquals(1920, best!!.width)
+        assertEquals(1080, best.height)
+
+        val fallbackAlt = cfg.pickAltForPayload(0)
+        assertNotNull(fallbackAlt)
+        assertEquals(2048, fallbackAlt!!.maxPacketSize)
     }
 
     @Test
