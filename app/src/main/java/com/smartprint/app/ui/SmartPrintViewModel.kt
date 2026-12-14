@@ -1,6 +1,7 @@
 package com.smartprint.app.ui
 
 import android.app.Application
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.hardware.usb.UsbDevice
@@ -39,6 +40,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.util.Locale
 
 data class PrintUiState(
     val isEnglish: Boolean = false,
@@ -98,6 +100,11 @@ class SmartPrintViewModel(application: Application) : AndroidViewModel(applicati
     private var pendingAuthDocCameraId: Int? = null
     private var docCameraDecodeJob: Job? = null
     private var docCameraFrameChannel: Channel<ByteArray>? = null
+    private val docCameraPrefs = application.getSharedPreferences(
+        "smartprint_doc_camera_prefs",
+        Context.MODE_PRIVATE
+    )
+    private var activeDocCameraPrefKey: String? = null
 
     private val _requestCameraPermissionTrigger = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     val requestCameraPermissionTrigger: SharedFlow<Unit> = _requestCameraPermissionTrigger.asSharedFlow()
@@ -473,6 +480,43 @@ class SmartPrintViewModel(application: Application) : AndroidViewModel(applicati
 
     // ==================== USB UVC 高拍仪 Workflow ====================
 
+    private fun buildDocCameraPrefKey(usbDevice: UsbDevice): String {
+        return String.format(Locale.US, "%04x_%04x", usbDevice.vendorId, usbDevice.productId)
+    }
+
+    private fun resolveInitialDocCameraRotation(
+        prefKey: String,
+        chosenFrame: UvcDescriptorParser.UvcFrameOption?
+    ): Int {
+        val deviceKey = "rot_$prefKey"
+        if (docCameraPrefs.contains(deviceKey)) {
+            return ((docCameraPrefs.getInt(deviceKey, 0) % 360) + 360) % 360
+        }
+        if (docCameraPrefs.contains("rot_global")) {
+            return ((docCameraPrefs.getInt("rot_global", 0) % 360) + 360) % 360
+        }
+        // Default: landscape UVC doc cameras (e.g. 3264x2448 / 1920x1080) shooting vertical A4 need 270° CW (90° CCW)
+        return if (chosenFrame != null && chosenFrame.width > chosenFrame.height) 270 else 0
+    }
+
+    private fun resolvePreferredDocCameraFrame(
+        prefKey: String,
+        supportedResolutions: List<UvcDescriptorParser.UvcFrameOption>
+    ): UvcDescriptorParser.UvcFrameOption? {
+        val savedRes = docCameraPrefs.getString("res_$prefKey", null)
+            ?: docCameraPrefs.getString("res_global", null)
+        if (!savedRes.isNullOrBlank()) {
+            supportedResolutions.firstOrNull { "${it.width}x${it.height}" == savedRes }?.let { return it }
+        }
+        return supportedResolutions
+            .filter { it.width in 1280..1920 && it.height in 720..1080 }
+            .maxByOrNull { it.pixels }
+            ?: supportedResolutions
+                .filter { it.width in 1280..2592 }
+                .maxByOrNull { it.pixels }
+            ?: supportedResolutions.firstOrNull()
+    }
+
     fun openDocCamera(desiredFrame: UvcDescriptorParser.UvcFrameOption? = null) {
         val cam = docCameras.value.firstOrNull()
         if (cam == null) {
@@ -495,14 +539,11 @@ class SmartPrintViewModel(application: Application) : AndroidViewModel(applicati
             return
         }
 
-        val chosenFrame = desiredFrame
-            ?: cam.supportedResolutions
-                .filter { it.width in 1280..1920 && it.height in 720..1080 }
-                .maxByOrNull { it.pixels }
-            ?: cam.supportedResolutions
-                .filter { it.width in 1280..2592 }
-                .maxByOrNull { it.pixels }
-            ?: cam.supportedResolutions.firstOrNull()
+        val prefKey = buildDocCameraPrefKey(usbDevice)
+        activeDocCameraPrefKey = prefKey
+
+        val chosenFrame = desiredFrame ?: resolvePreferredDocCameraFrame(prefKey, cam.supportedResolutions)
+        val initialRotation = resolveInitialDocCameraRotation(prefKey, chosenFrame)
 
         docCameraDecodeJob?.cancel()
         docCameraFrameChannel?.close()
@@ -514,6 +555,7 @@ class SmartPrintViewModel(application: Application) : AndroidViewModel(applicati
             it.copy(
                 isDocCameraOpen = true,
                 docCameraActiveFrame = chosenFrame,
+                docCameraRotationDeg = initialRotation,
                 docCameraError = null,
                 docCameraHealthWarning = null,
                 docCameraDiagnostics = null,
@@ -571,11 +613,21 @@ class SmartPrintViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun switchDocCameraResolution(frame: UvcDescriptorParser.UvcFrameOption) {
+        val resValue = "${frame.width}x${frame.height}"
+        docCameraPrefs.edit().apply {
+            activeDocCameraPrefKey?.let { putString("res_$it", resValue) }
+            putString("res_global", resValue)
+        }.apply()
         openDocCamera(desiredFrame = frame)
     }
 
     fun rotateDocCameraPreview() {
-        _uiState.update { it.copy(docCameraRotationDeg = (it.docCameraRotationDeg + 90) % 360) }
+        val nextRot = (_uiState.value.docCameraRotationDeg + 90) % 360
+        _uiState.update { it.copy(docCameraRotationDeg = nextRot) }
+        docCameraPrefs.edit().apply {
+            activeDocCameraPrefKey?.let { putInt("rot_$it", nextRot) }
+            putInt("rot_global", nextRot)
+        }.apply()
     }
 
     fun captureDocCameraShot() {
