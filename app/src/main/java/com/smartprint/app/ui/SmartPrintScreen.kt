@@ -45,6 +45,7 @@ import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Usb
@@ -138,13 +139,15 @@ import java.util.Locale
 @Composable
 fun SmartPrintRootScreen(
     viewModel: SmartPrintViewModel,
+    appVersion: String = "",
     onPickDocumentOrImage: () -> Unit,
     onPickImages: () -> Unit,
     onPickImageForOcr: () -> Unit,
     onLaunchCameraScan: () -> Unit,
     onShareFile: (android.net.Uri, String) -> Unit,
     onOpenSystemPrintSettings: () -> Unit,
-    onOpenAppSettings: () -> Unit = {}
+    onOpenAppSettings: () -> Unit = {},
+    onCheckUpdate: () -> Unit = {}
 ) {
     val printers by viewModel.allPrinters.collectAsState()
     val selectedPrinter by viewModel.selectedPrinter.collectAsState()
@@ -519,6 +522,7 @@ fun SmartPrintRootScreen(
     if (showAboutDialog) {
         AboutAndHelpDialog(
             isEnglish = en,
+            appVersion = appVersion,
             selectedPrinter = selectedPrinter,
             onDismiss = { showAboutDialog = false },
             onOpenSystemPrintSettings = {
@@ -528,6 +532,10 @@ fun SmartPrintRootScreen(
             onOpenDriverDiag = {
                 showAboutDialog = false
                 inspectPrinter = selectedPrinter
+            },
+            onCheckUpdate = {
+                showAboutDialog = false
+                onCheckUpdate()
             }
         )
     }
@@ -2080,14 +2088,17 @@ private fun InkLevelsRow(markers: List<InkMarker>) {
 @Composable
 private fun AboutAndHelpDialog(
     isEnglish: Boolean,
+    appVersion: String,
     selectedPrinter: DiscoveredPrinter?,
     onDismiss: () -> Unit,
     onOpenSystemPrintSettings: () -> Unit,
-    onOpenDriverDiag: () -> Unit
+    onOpenDriverDiag: () -> Unit,
+    onCheckUpdate: () -> Unit
 ) {
+    val versionSuffix = if (appVersion.isNotBlank()) " v$appVersion" else ""
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (isEnglish) "About SmartPrint" else "关于智印助手") },
+        title = { Text(if (isEnglish) "About SmartPrint$versionSuffix" else "关于智印助手$versionSuffix") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
@@ -2101,6 +2112,11 @@ private fun AboutAndHelpDialog(
                     },
                     style = MaterialTheme.typography.bodySmall
                 )
+                OutlinedButton(onClick = onCheckUpdate, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Default.SystemUpdate, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (isEnglish) "Check for Updates" else "检查更新")
+                }
                 if (selectedPrinter != null) {
                     OutlinedButton(onClick = onOpenDriverDiag, modifier = Modifier.fillMaxWidth()) {
                         Text(if (isEnglish) "Inspect Current Printer Driver" else "查看当前打印机驱动诊断")

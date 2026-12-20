@@ -21,6 +21,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.smartprint.app.ui.SmartPrintRootScreen
 import com.smartprint.app.ui.SmartPrintViewModel
 import com.smartprint.app.ui.theme.SmartPrintTheme
+import com.smartprint.app.update.appUpdater
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -104,6 +105,7 @@ class MainActivity : ComponentActivity() {
             SmartPrintTheme {
                 SmartPrintRootScreen(
                     viewModel = viewModel,
+                    appVersion = appUpdater.currentVersion(this),
                     onPickDocumentOrImage = {
                         openDocOrImageLauncher.launch(
                             arrayOf(
@@ -152,10 +154,15 @@ class MainActivity : ComponentActivity() {
                             }
                             startActivity(settingsIntent)
                         }
+                    },
+                    onCheckUpdate = {
+                        appUpdater.checkNow(this, isEnglish = viewModel.uiState.value.isEnglish)
                     }
                 )
             }
         }
+        // 有新版本时提示（每 20 小时最多自动检查一次）
+        appUpdater.autoCheck(this, isEnglish = viewModel.uiState.value.isEnglish)
     }
 
     override fun onResume() {
