@@ -177,7 +177,7 @@ class OnnxDocumentModel private constructor(
             minCornerPeak = minCornerPeak
         )
 
-        val quad = decoded.quad
+        val rawQuad = decoded.quad
             ?: return DocumentDetectionResult(
                 quad = null,
                 engine = DetectionEngine.NONE,
@@ -185,6 +185,10 @@ class OnnxDocumentModel private constructor(
                 inferenceMs = elapsedMs(),
                 detail = decoded.rejectReason ?: "Heatmap decode rejected"
             )
+
+        // Guard against snapping to printed rectangular borders (e.g. calibration certificates / tables)
+        // when identical bright paper clearly continues outside a predicted edge.
+        val quad = refineQuadAgainstInteriorPrintedLines(rawQuad, argb, width, height)
 
         // Avoid returning a meaningless micro-crop when all 4 edges sit flush on [0, 1] without dark borders
         if (quad.isFullPage(0.008f) && !hasVisibleOuterBorder(argb, width, height)) {
@@ -197,12 +201,13 @@ class OnnxDocumentModel private constructor(
             )
         }
 
+        val expandedNote = if (quad != rawQuad) ", margin-guarded" else ""
         return DocumentDetectionResult(
             quad = quad,
             engine = DetectionEngine.ENGINE_ONNX,
             confidence = decoded.meanConfidence,
             inferenceMs = elapsedMs(),
-            detail = "ONNX ok (min=${"%.2f".format(decoded.minConfidence)}, mean=${"%.2f".format(decoded.meanConfidence)})"
+            detail = "ONNX ok (min=${"%.2f".format(decoded.minConfidence)}, mean=${"%.2f".format(decoded.meanConfidence)}$expandedNote)"
         )
     }
 
@@ -582,6 +587,200 @@ class OnnxDocumentModel private constructor(
                 }
             }
             return borderCnt > 0 && (darkCnt.toFloat() / borderCnt) >= 0.08f
+        }
+
+        /**
+         * Refines a detected quad if any predicted edge snapped onto an interior printed frame line
+         * (e.g. certificate border or table box) while identical bright paper clearly continues outside.
+         * Walks only those affected edges outward until hitting the actual desk/background drop-off
+         * or image boundary. Strictly matches interior paper RGB + luma so light wooden desks are never
+         * falsely expanded.
+         */
+        internal fun refineQuadAgainstInteriorPrintedLines(
+            quad: DocumentQuad,
+            argb: IntArray,
+            w: Int,
+            h: Int
+        ): DocumentQuad {
+            if (w < 32 || h < 32 || argb.size < w * h) return quad
+            val ordered = DocumentRectifier.orderQuadClockwise(quad)
+
+            // 1. Model bright interior paper appearance (P70..P95 brightness ignores ink/stamps)
+            val interiorSamples = ArrayList<Int>(81)
+            for (iy in 0 until 9) {
+                val v = 0.15f + 0.70f * (iy / 8f)
+                for (ix in 0 until 9) {
+                    val u = 0.15f + 0.70f * (ix / 8f)
+                    val topX = ordered.topLeft.x * (1f - u) + ordered.topRight.x * u
+                    val topY = ordered.topLeft.y * (1f - u) + ordered.topRight.y * u
+                    val botX = ordered.bottomLeft.x * (1f - u) + ordered.bottomRight.x * u
+                    val botY = ordered.bottomLeft.y * (1f - u) + ordered.bottomRight.y * u
+                    val px = ((topX * (1f - v) + botX * v) * w).roundToInt().coerceIn(0, w - 1)
+                    val py = ((topY * (1f - v) + botY * v) * h).roundToInt().coerceIn(0, h - 1)
+                    interiorSamples.add(argb[py * w + px])
+                }
+            }
+            if (interiorSamples.size < 20) return ordered
+            interiorSamples.sortBy { lumaOf(it) }
+            val startIdx = (interiorSamples.size * 0.65f).roundToInt().coerceIn(0, interiorSamples.lastIndex)
+            val endIdx = (interiorSamples.size * 0.95f).roundToInt().coerceIn(startIdx + 1, interiorSamples.size)
+            var sumR = 0f
+            var sumG = 0f
+            var sumB = 0f
+            var sumL = 0f
+            val cnt = endIdx - startIdx
+            for (i in startIdx until endIdx) {
+                val c = interiorSamples[i]
+                val r = ((c ushr 16) and 0xFF).toFloat()
+                val g = ((c ushr 8) and 0xFF).toFloat()
+                val b = (c and 0xFF).toFloat()
+                sumR += r
+                sumG += g
+                sumB += b
+                sumL += 0.299f * r + 0.587f * g + 0.114f * b
+            }
+            val paperR = sumR / cnt
+            val paperG = sumG / cnt
+            val paperB = sumB / cnt
+            val paperLuma = sumL / cnt
+            if (paperLuma < 110f) return ordered
+
+            fun isSamePaper(c: Int): Boolean {
+                val r = ((c ushr 16) and 0xFF).toFloat()
+                val g = ((c ushr 8) and 0xFF).toFloat()
+                val b = (c and 0xFF).toFloat()
+                val luma = 0.299f * r + 0.587f * g + 0.114f * b
+                val colorDist = abs(r - paperR) + abs(g - paperG) + abs(b - paperB)
+                return colorDist <= 42f && abs(luma - paperLuma) <= 24f
+            }
+
+            val pts = arrayOf(
+                ordered.topLeft.x * w to ordered.topLeft.y * h,
+                ordered.topRight.x * w to ordered.topRight.y * h,
+                ordered.bottomRight.x * w to ordered.bottomRight.y * h,
+                ordered.bottomLeft.x * w to ordered.bottomLeft.y * h
+            )
+            val cx = (pts[0].first + pts[1].first + pts[2].first + pts[3].first) * 0.25f
+            val cy = (pts[0].second + pts[1].second + pts[2].second + pts[3].second) * 0.25f
+
+            val outNx = FloatArray(4)
+            val outNy = FloatArray(4)
+            val lineOff = FloatArray(4)
+            val shifts = FloatArray(4)
+            var anyShifted = false
+
+            val maxShiftPx = max(w, h) * 0.14f
+            val stepPx = max(1.5f, min(w, h) / 140f)
+            val probeStartPx = max(2.5f, min(w, h) / 90f)
+            val probeEndPx = max(6.0f, min(w, h) / 36f)
+            val samplesPerSide = 24
+
+            for (s in 0 until 4) {
+                val a = pts[s]
+                val b = pts[(s + 1) % 4]
+                val dx = b.first - a.first
+                val dy = b.second - a.second
+                val len = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                if (len < 12f) return ordered
+
+                // Outward unit normal pointing AWAY from quad centroid
+                var nx = -dy / len
+                var ny = dx / len
+                val midX = (a.first + b.first) * 0.5f
+                val midY = (a.second + b.second) * 0.5f
+                if (nx * (midX - cx) + ny * (midY - cy) < 0f) {
+                    nx = -nx
+                    ny = -ny
+                }
+                outNx[s] = nx
+                outNy[s] = ny
+                lineOff[s] = nx * a.first + ny * a.second
+
+                // Skip edges already flush with image frame
+                val flushMargin = 1.6f
+                val alreadyFlush = (a.first <= flushMargin && b.first <= flushMargin) ||
+                    (a.first >= w - 1 - flushMargin && b.first >= w - 1 - flushMargin) ||
+                    (a.second <= flushMargin && b.second <= flushMargin) ||
+                    (a.second >= h - 1 - flushMargin && b.second >= h - 1 - flushMargin)
+                if (alreadyFlush) continue
+
+                // Check exterior band just outside the predicted edge (past any 1-2px printed border line)
+                var extChecks = 0
+                var extPaper = 0
+                val probeDists = floatArrayOf(probeStartPx, (probeStartPx + probeEndPx) * 0.5f, probeEndPx)
+                for (d in probeDists) {
+                    for (k in 0 until samplesPerSide) {
+                        val t = 0.12f + 0.76f * (k.toFloat() / (samplesPerSide - 1))
+                        val ex = (a.first + dx * t + nx * d).roundToInt()
+                        val ey = (a.second + dy * t + ny * d).roundToInt()
+                        if (ex in 0 until w && ey in 0 until h) {
+                            extChecks++
+                            if (isSamePaper(argb[ey * w + ex])) extPaper++
+                        }
+                    }
+                }
+                if (extChecks < 12) continue
+                val extPaperRatio = extPaper.toFloat() / extChecks
+                if (extPaperRatio < 0.65f) continue
+
+                // White paper continues past this edge: walk outward until background drop-off or frame edge
+                var bestShift = probeStartPx
+                var d = probeStartPx
+                while (d <= maxShiftPx) {
+                    var inBounds = 0
+                    var paperHits = 0
+                    for (k in 0 until samplesPerSide) {
+                        val t = 0.12f + 0.76f * (k.toFloat() / (samplesPerSide - 1))
+                        val ex = (a.first + dx * t + nx * d).roundToInt()
+                        val ey = (a.second + dy * t + ny * d).roundToInt()
+                        if (ex in 0 until w && ey in 0 until h) {
+                            inBounds++
+                            if (isSamePaper(argb[ey * w + ex])) paperHits++
+                        }
+                    }
+                    if (inBounds < 6) {
+                        // Paper continued all the way to the image boundary
+                        bestShift = d
+                        break
+                    }
+                    val ratio = paperHits.toFloat() / inBounds
+                    if (ratio >= 0.48f) {
+                        bestShift = d
+                        d += stepPx
+                    } else {
+                        break
+                    }
+                }
+
+                if (bestShift >= probeStartPx) {
+                    shifts[s] = bestShift
+                    lineOff[s] += bestShift
+                    anyShifted = true
+                }
+            }
+
+            if (!anyShifted) return ordered
+
+            // Recompute 4 corners from the intersections of the 4 (possibly outward-shifted) lines
+            val newPts = ArrayList<NormalizedPoint>(4)
+            for (i in 0 until 4) {
+                val s1 = (i + 3) % 4
+                val s2 = i
+                val a1 = outNx[s1].toDouble()
+                val b1 = outNy[s1].toDouble()
+                val c1 = lineOff[s1].toDouble()
+                val a2 = outNx[s2].toDouble()
+                val b2 = outNy[s2].toDouble()
+                val c2 = lineOff[s2].toDouble()
+                val det = a1 * b2 - a2 * b1
+                if (abs(det) < 1e-4) return ordered
+                val ix = ((c1 * b2 - c2 * b1) / det).toFloat() / w.toFloat()
+                val iy = ((a1 * c2 - a2 * c1) / det).toFloat() / h.toFloat()
+                newPts.add(NormalizedPoint(ix, iy).clamped())
+            }
+
+            val refined = DocumentRectifier.orderPointsClockwise(newPts)
+            return if (isValidDetectedQuad(refined)) refined else ordered
         }
 
         private fun lumaOf(c: Int): Float {

@@ -226,9 +226,13 @@ internal class UvcBulkFrameAssembler(
  */
 class UvcCameraEngine(private val usbManager: UsbManager) {
 
-    private data class ProbeCommitResult(
+    internal data class ProbeCommitResult(
         val maxVideoFrameSize: Int,
-        val maxPayloadTransferSize: Int
+        val maxPayloadTransferSize: Int,
+        val negotiatedFormatIndex: Int = 0,
+        val negotiatedFrameIndex: Int = 0,
+        val probeLen: Int = 26,
+        val exactMatch: Boolean = false
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -314,8 +318,22 @@ class UvcCameraEngine(private val usbManager: UsbManager) {
                         }
                         localVsIntf = vsIntf
 
-                        // Negotiate VS_PROBE_CONTROL & VS_COMMIT_CONTROL (UVC 1.1 / 1.5 fallback)
-                        val negotiated = negotiateProbeCommit(conn, config.streamingInterfaceNumber, frame)
+                        // Reset streaming interface / Bulk endpoint before Probe/Commit so Sonix firmware
+                        // cleanly accepts resolution switches (e.g. 1920x1080 -> 3264x2448)
+                        runCatching { conn.setInterface(vsIntf) }
+                        if (UvcNativeBridge.isAvailable) {
+                            runCatching {
+                                UvcNativeBridge.nativeSetInterface(conn.fileDescriptor, config.streamingInterfaceNumber, 0)
+                            }
+                        }
+                        config.streamingAlts.firstOrNull { it.isBulk }?.let { bulkAlt ->
+                            runCatching {
+                                conn.controlTransfer(0x02, 0x01, 0x0000, bulkAlt.endpointAddress, null, 0, 1000)
+                            }
+                        }
+
+                        // Negotiate VS_PROBE_CONTROL & VS_COMMIT_CONTROL (UVC 1.0/1.1/1.5 length-aware + frame verification)
+                        val negotiated = negotiateProbeCommit(conn, config.streamingInterfaceNumber, config.bcdUvc, frame)
                         val maxPayload = negotiated.maxPayloadTransferSize
                         if (maxPayload <= 0) {
                             Log.w(TAG, "Negotiated maxPayloadTransferSize=$maxPayload; selecting balanced alt setting")
@@ -324,8 +342,10 @@ class UvcCameraEngine(private val usbManager: UsbManager) {
                             ?: throw IOException("未找到可用的高拍仪视频传输端点")
 
                         val modeStr = if (alt.isBulk) "BULK" else "ISO"
+                        val matchTag = if (negotiated.exactMatch) "ok" else "MISMATCH"
                         onDiagnostics(
                             "$modeStr alt=${alt.altSetting} ep=0x${alt.endpointAddress.toString(16)} " +
+                                "probe=${negotiated.probeLen}B frm=${negotiated.negotiatedFrameIndex}/${frame.frameIndex}($matchTag) " +
                                 "maxPkt=${alt.maxPacketSize} payload=$maxPayload | starting..."
                         )
 
@@ -334,9 +354,12 @@ class UvcCameraEngine(private val usbManager: UsbManager) {
                         }
                         Log.i(
                             TAG,
-                            "UVC negotiated ${frame.label}: maxFrame=${negotiated.maxVideoFrameSize} " +
-                                "maxPayload=$maxPayload -> selected alt=${alt.altSetting} " +
-                                "($modeStr ep=0x${alt.endpointAddress.toString(16)} maxPkt=${alt.maxPacketSize}), candidates=[$allAltsLog]"
+                            "UVC negotiated ${frame.label} (bcdUVC=0x${config.bcdUvc.toString(16)}): " +
+                                "probeLen=${negotiated.probeLen} fmt=${negotiated.negotiatedFormatIndex}/${frame.formatIndex} " +
+                                "frm=${negotiated.negotiatedFrameIndex}/${frame.frameIndex} exact=${negotiated.exactMatch} " +
+                                "maxFrame=${negotiated.maxVideoFrameSize} maxPayload=$maxPayload -> " +
+                                "selected alt=${alt.altSetting} ($modeStr ep=0x${alt.endpointAddress.toString(16)} " +
+                                "maxPkt=${alt.maxPacketSize}), candidates=[$allAltsLog]"
                         )
 
                         if (alt.isBulk) {
@@ -418,55 +441,32 @@ class UvcCameraEngine(private val usbManager: UsbManager) {
     }
 
     /**
-     * Standard UVC 1.1/1.5 VS_PROBE_CONTROL (SET_CUR -> GET_CUR) + VS_COMMIT_CONTROL (SET_CUR).
-     * Returns negotiated dwMaxVideoFrameSize & dwMaxPayloadTransferSize.
+     * Spec-compliant UVC 1.0 / 1.1 / 1.5 VS_PROBE_CONTROL & VS_COMMIT_CONTROL negotiation.
+     * Queries GET_LEN, tries lengths matching bcdUVC (48 / 34 / 26 bytes), never lets a failed
+     * GET_CUR overwrite the requested formatIndex/frameIndex, and verifies that the camera's
+     * returned bFormatIndex/bFrameIndex actually match the requested resolution before committing.
      */
     private fun negotiateProbeCommit(
         conn: UsbDeviceConnection,
         streamingIntf: Int,
+        bcdUvc: Int,
         frame: UvcDescriptorParser.UvcFrameOption
     ): ProbeCommitResult {
-        val probe = ByteArray(26)
-        probe[0] = 0x01
-        probe[1] = 0x00
-        probe[2] = frame.formatIndex.toByte()
-        probe[3] = frame.frameIndex.toByte()
-        val interval = frame.defaultFrameInterval
-        probe[4] = (interval and 0xFF).toByte()
-        probe[5] = ((interval ushr 8) and 0xFF).toByte()
-        probe[6] = ((interval ushr 16) and 0xFF).toByte()
-        probe[7] = ((interval ushr 24) and 0xFF).toByte()
-
-        val setProbe11 = conn.controlTransfer(0x21, 0x01, 0x0100, streamingIntf, probe, probe.size, 2000)
-
-        val negotiated = ByteArray(26)
-        val got11 = conn.controlTransfer(0xA1, 0x81, 0x0100, streamingIntf, negotiated, negotiated.size, 2000)
-        val commitBuf = if (got11 >= 26) negotiated else probe
-
-        val commitRes = conn.controlTransfer(0x21, 0x01, 0x0200, streamingIntf, commitBuf, commitBuf.size, 2000)
-        var finalBuf = commitBuf
-
-        if (commitRes < 0 || setProbe11 < 0) {
-            val probe15 = ByteArray(34).also { commitBuf.copyInto(it) }
-            val set15 = conn.controlTransfer(0x21, 0x01, 0x0100, streamingIntf, probe15, probe15.size, 2000)
-            val got15 = conn.controlTransfer(0xA1, 0x81, 0x0100, streamingIntf, probe15, probe15.size, 2000)
-            val commit15 = conn.controlTransfer(0x21, 0x01, 0x0200, streamingIntf, probe15, probe15.size, 2000)
-            Log.i(TAG, "UVC 1.5 fallback: set15=$set15 got15=$got15 commit15=$commit15")
-            if (got15 >= 26 || commit15 >= 0) {
-                finalBuf = probe15
-            }
+        val result = negotiateProbeCommitPure(
+            streamingIntf = streamingIntf,
+            bcdUvc = bcdUvc,
+            frame = frame
+        ) { reqType, req, value, index, buffer, length, timeout ->
+            conn.controlTransfer(reqType, req, value, index, buffer, length, timeout)
         }
-
-        val maxVideoFrame = (finalBuf[18].toInt() and 0xFF) or
-            ((finalBuf[19].toInt() and 0xFF) shl 8) or
-            ((finalBuf[20].toInt() and 0xFF) shl 16) or
-            ((finalBuf[21].toInt() and 0xFF) shl 24)
-        val maxPayload = (finalBuf[22].toInt() and 0xFF) or
-            ((finalBuf[23].toInt() and 0xFF) shl 8) or
-            ((finalBuf[24].toInt() and 0xFF) shl 16) or
-            ((finalBuf[25].toInt() and 0xFF) shl 24)
-        Log.i(TAG, "negotiateProbeCommit: set11=$setProbe11 got11=$got11 commit11=$commitRes maxFrame=$maxVideoFrame maxPayload=$maxPayload")
-        return ProbeCommitResult(maxVideoFrame, maxPayload)
+        Log.i(
+            TAG,
+            "negotiateProbeCommit result: probeLen=${result.probeLen} " +
+                "fmt=${result.negotiatedFormatIndex}/${frame.formatIndex} " +
+                "frm=${result.negotiatedFrameIndex}/${frame.frameIndex} exact=${result.exactMatch} " +
+                "maxFrame=${result.maxVideoFrameSize} maxPayload=${result.maxPayloadTransferSize}"
+        )
+        return result
     }
 
     private fun runBulkLoop(
@@ -509,47 +509,54 @@ class UvcCameraEngine(private val usbManager: UsbManager) {
         val streamStartMs = System.currentTimeMillis()
         var lastStatMs = streamStartMs
 
-        while (isStillActive()) {
-            val n = conn.bulkTransfer(ep, readBuf, readBuf.size, 1000)
-            if (n < 0) {
-                timeouts++
-            } else {
-                rxChunks++
-                assembler.feedChunk(readBuf, n)
+        try {
+            while (isStillActive()) {
+                val n = conn.bulkTransfer(ep, readBuf, readBuf.size, 1000)
+                if (n < 0) {
+                    timeouts++
+                } else {
+                    rxChunks++
+                    assembler.feedChunk(readBuf, n)
+                }
+
+                val now = System.currentTimeMillis()
+                if (now - lastStatMs >= 1800L) {
+                    if (!assembler.allowMissingEoiFallback &&
+                        now - streamStartMs >= 2000L &&
+                        assembler.totalCompleteEver == 0 &&
+                        assembler.incompleteFrames > 0
+                    ) {
+                        assembler.allowMissingEoiFallback = true
+                        Log.w(TAG, "Enabling Bulk missing-EOI fallback after 2s with 0 complete frames")
+                    }
+
+                    val ok = assembler.completeFrames
+                    val inc = assembler.incompleteFrames
+                    val err = assembler.errPackets
+                    val lastB = assembler.lastRawBytes
+                    val fbStr = if (assembler.allowMissingEoiFallback) " fb=1" else ""
+                    val diag = "BULK alt=${alt.altSetting} ep=0x${alt.endpointAddress.toString(16)} " +
+                        "maxPkt=${ep.maxPacketSize} payload=$maxPayloadTransferSize | " +
+                        "pkts=$rxChunks ok=$ok inc=$inc err=$err to=$timeouts last=${lastB}B$fbStr"
+                    Log.i(TAG, "UVC diag: $diag")
+                    onDiagnostics(diag)
+
+                    if (ok == 0 && (inc > 0 || err > 0 || timeouts > 0)) {
+                        onHealthWarning("高拍仪 Bulk 流异常 (残帧=$inc, 超时=$timeouts)，建议切换分辨率或检查 OTG 连接")
+                    } else if (ok > 0) {
+                        onHealthWarning(null)
+                    }
+
+                    rxChunks = 0
+                    timeouts = 0
+                    assembler.resetWindowCounters()
+                    lastStatMs = now
+                }
             }
-
-            val now = System.currentTimeMillis()
-            if (now - lastStatMs >= 1800L) {
-                if (!assembler.allowMissingEoiFallback &&
-                    now - streamStartMs >= 2000L &&
-                    assembler.totalCompleteEver == 0 &&
-                    assembler.incompleteFrames > 0
-                ) {
-                    assembler.allowMissingEoiFallback = true
-                    Log.w(TAG, "Enabling Bulk missing-EOI fallback after 2s with 0 complete frames")
-                }
-
-                val ok = assembler.completeFrames
-                val inc = assembler.incompleteFrames
-                val err = assembler.errPackets
-                val lastB = assembler.lastRawBytes
-                val fbStr = if (assembler.allowMissingEoiFallback) " fb=1" else ""
-                val diag = "BULK alt=${alt.altSetting} ep=0x${alt.endpointAddress.toString(16)} " +
-                    "maxPkt=${ep.maxPacketSize} payload=$maxPayloadTransferSize | " +
-                    "pkts=$rxChunks ok=$ok inc=$inc err=$err to=$timeouts last=${lastB}B$fbStr"
-                Log.i(TAG, "UVC diag: $diag")
-                onDiagnostics(diag)
-
-                if (ok == 0 && (inc > 0 || err > 0 || timeouts > 0)) {
-                    onHealthWarning("高拍仪 Bulk 流异常 (残帧=$inc, 超时=$timeouts)，建议切换分辨率或检查 OTG 连接")
-                } else if (ok > 0) {
-                    onHealthWarning(null)
-                }
-
-                rxChunks = 0
-                timeouts = 0
-                assembler.resetWindowCounters()
-                lastStatMs = now
+        } finally {
+            // Clear halt on Bulk IN endpoint when stopping so the next resolution switch starts cleanly
+            runCatching {
+                conn.controlTransfer(0x02, 0x01, 0x0000, ep.address, null, 0, 1000)
             }
         }
     }
@@ -566,6 +573,229 @@ class UvcCameraEngine(private val usbManager: UsbManager) {
 
     companion object {
         private const val TAG = "UvcCameraEngine"
+
+        private const val UVC_REQ_TYPE_SET = 0x21
+        private const val UVC_REQ_TYPE_GET = 0xA1
+        private const val UVC_SET_CUR = 0x01
+        private const val UVC_GET_CUR = 0x81
+        private const val UVC_GET_LEN = 0x85
+        private const val VS_PROBE_CONTROL = 0x0100
+        private const val VS_COMMIT_CONTROL = 0x0200
+
+        /**
+         * Pure-Kotlin, JVM-testable UVC 1.0 / 1.1 / 1.5 Probe/Commit state machine.
+         *
+         * Fixes two critical bugs that caused Sonix UVC 1.1/1.5 doc cameras to stay stuck at 16:9 1080p:
+         * 1. Queries GET_LEN and orders candidate probe sizes (48 / 34 / 26) according to bcdUVC instead of
+         *    blindly sending 26 bytes first.
+         * 2. Never lets a failed/ignored probe's GET_CUR overwrite the requested formatIndex/frameIndex,
+         *    and checks whether the camera's negotiated bFormatIndex/bFrameIndex actually match the target
+         *    (retrying next protocol length and flexible frameInterval=0 if firmware ignored the probe).
+         */
+        internal fun negotiateProbeCommitPure(
+            streamingIntf: Int,
+            bcdUvc: Int,
+            frame: UvcDescriptorParser.UvcFrameOption,
+            controlTransfer: (Int, Int, Int, Int, ByteArray, Int, Int) -> Int
+        ): ProbeCommitResult {
+            val candidateLens = LinkedHashSet<Int>(4)
+            val lenBuf = ByteArray(2)
+            val gotLen = controlTransfer(
+                UVC_REQ_TYPE_GET,
+                UVC_GET_LEN,
+                VS_PROBE_CONTROL,
+                streamingIntf,
+                lenBuf,
+                2,
+                1000
+            )
+            if (gotLen >= 2) {
+                val reportedLen = (lenBuf[0].toInt() and 0xFF) or ((lenBuf[1].toInt() and 0xFF) shl 8)
+                if (reportedLen == 26 || reportedLen == 34 || reportedLen == 48) {
+                    candidateLens.add(reportedLen)
+                }
+            }
+            when {
+                bcdUvc >= 0x0150 -> {
+                    candidateLens.add(48); candidateLens.add(34); candidateLens.add(26)
+                }
+                bcdUvc >= 0x0110 -> {
+                    candidateLens.add(34); candidateLens.add(26); candidateLens.add(48)
+                }
+                else -> {
+                    candidateLens.add(26); candidateLens.add(34); candidateLens.add(48)
+                }
+            }
+
+            fun buildProbe(len: Int, interval: Int, seed: ByteArray?): ByteArray {
+                return ByteArray(len).apply {
+                    if (seed != null && seed.size >= len) {
+                        System.arraycopy(seed, 0, this, 0, len)
+                    }
+                    // bmHint = 0x0000: allow firmware to adjust dwFrameInterval for high resolutions (e.g. 3264x2448)
+                    this[0] = 0x00
+                    this[1] = 0x00
+                    this[2] = frame.formatIndex.toByte()
+                    this[3] = frame.frameIndex.toByte()
+                    this[4] = (interval and 0xFF).toByte()
+                    this[5] = ((interval ushr 8) and 0xFF).toByte()
+                    this[6] = ((interval ushr 16) and 0xFF).toByte()
+                    this[7] = ((interval ushr 24) and 0xFF).toByte()
+                    // Clear old frame/payload sizes so firmware recomputes them for the newly requested resolution
+                    for (i in 18..25) {
+                        if (i < len) this[i] = 0
+                    }
+                }
+            }
+
+            fun parseLe32(buf: ByteArray, off: Int): Int {
+                return (buf[off].toInt() and 0xFF) or
+                    ((buf[off + 1].toInt() and 0xFF) shl 8) or
+                    ((buf[off + 2].toInt() and 0xFF) shl 16) or
+                    ((buf[off + 3].toInt() and 0xFF) shl 24)
+            }
+
+            var fallbackBuf: ByteArray? = null
+            var fallbackLen = candidateLens.first()
+
+            val intervalAttempts = if (frame.defaultFrameInterval > 0) {
+                intArrayOf(frame.defaultFrameInterval, 0)
+            } else {
+                intArrayOf(0)
+            }
+
+            for (len in candidateLens) {
+                // Pre-seed vendor defaults via GET_CUR before explicitly overwriting our target format/frame
+                val seedBuf = ByteArray(len)
+                val seedRc = controlTransfer(
+                    UVC_REQ_TYPE_GET,
+                    UVC_GET_CUR,
+                    VS_PROBE_CONTROL,
+                    streamingIntf,
+                    seedBuf,
+                    len,
+                    1000
+                )
+                val validSeed = if (seedRc >= 26) seedBuf else null
+
+                var lenRejected = false
+                for (interval in intervalAttempts) {
+                    val probe = buildProbe(len, interval, validSeed)
+                    val setRc = controlTransfer(
+                        UVC_REQ_TYPE_SET,
+                        UVC_SET_CUR,
+                        VS_PROBE_CONTROL,
+                        streamingIntf,
+                        probe,
+                        len,
+                        2000
+                    )
+                    if (setRc < 0) {
+                        // A negative return on defaultInterval usually means this wLength is rejected by firmware
+                        if (interval == intervalAttempts.first()) {
+                            lenRejected = true
+                        }
+                        continue
+                    }
+
+                    val negotiated = ByteArray(len)
+                    val gotRc = controlTransfer(
+                        UVC_REQ_TYPE_GET,
+                        UVC_GET_CUR,
+                        VS_PROBE_CONTROL,
+                        streamingIntf,
+                        negotiated,
+                        len,
+                        2000
+                    )
+                    if (gotRc < 26) continue
+
+                    val negFmt = negotiated[2].toInt() and 0xFF
+                    val negFrm = negotiated[3].toInt() and 0xFF
+                    if (fallbackBuf == null) {
+                        fallbackBuf = negotiated.copyOf()
+                        fallbackLen = len
+                    }
+
+                    if (negFmt == frame.formatIndex && negFrm == frame.frameIndex) {
+                        var commitBuf = negotiated
+                        // Optional 2nd-pass settle when firmware leaves frame/payload sizes 0 on first pass
+                        if (parseLe32(commitBuf, 18) <= 0 || parseLe32(commitBuf, 22) <= 0) {
+                            val set2 = controlTransfer(
+                                UVC_REQ_TYPE_SET,
+                                UVC_SET_CUR,
+                                VS_PROBE_CONTROL,
+                                streamingIntf,
+                                commitBuf,
+                                len,
+                                2000
+                            )
+                            if (set2 >= 0) {
+                                val settled = ByteArray(len)
+                                val got2 = controlTransfer(
+                                    UVC_REQ_TYPE_GET,
+                                    UVC_GET_CUR,
+                                    VS_PROBE_CONTROL,
+                                    streamingIntf,
+                                    settled,
+                                    len,
+                                    2000
+                                )
+                                if (got2 >= 26 &&
+                                    (settled[2].toInt() and 0xFF) == frame.formatIndex &&
+                                    (settled[3].toInt() and 0xFF) == frame.frameIndex
+                                ) {
+                                    commitBuf = settled
+                                }
+                            }
+                        }
+
+                        val commitRc = controlTransfer(
+                            UVC_REQ_TYPE_SET,
+                            UVC_SET_CUR,
+                            VS_COMMIT_CONTROL,
+                            streamingIntf,
+                            commitBuf,
+                            len,
+                            2000
+                        )
+                        if (commitRc >= 0) {
+                            return ProbeCommitResult(
+                                maxVideoFrameSize = parseLe32(commitBuf, 18),
+                                maxPayloadTransferSize = parseLe32(commitBuf, 22),
+                                negotiatedFormatIndex = negFmt,
+                                negotiatedFrameIndex = negFrm,
+                                probeLen = len,
+                                exactMatch = true
+                            )
+                        }
+                    }
+                }
+                if (lenRejected) continue
+            }
+
+            // Fallback: commit best negotiated buffer (or fresh target probe) so camera still streams
+            val finalBuf = fallbackBuf ?: buildProbe(fallbackLen, frame.defaultFrameInterval, null)
+            controlTransfer(
+                UVC_REQ_TYPE_SET,
+                UVC_SET_CUR,
+                VS_COMMIT_CONTROL,
+                streamingIntf,
+                finalBuf,
+                finalBuf.size,
+                2000
+            )
+            val finalFmt = finalBuf[2].toInt() and 0xFF
+            val finalFrm = finalBuf[3].toInt() and 0xFF
+            return ProbeCommitResult(
+                maxVideoFrameSize = parseLe32(finalBuf, 18),
+                maxPayloadTransferSize = parseLe32(finalBuf, 22),
+                negotiatedFormatIndex = finalFmt,
+                negotiatedFrameIndex = finalFrm,
+                probeLen = finalBuf.size,
+                exactMatch = (finalFmt == frame.formatIndex && finalFrm == frame.frameIndex)
+            )
+        }
 
         internal fun trimCompleteJpegOrNull(raw: ByteArray): ByteArray? {
             if (raw.size < 256) return null

@@ -15,6 +15,7 @@ object UvcDescriptorParser {
     private const val SUBCLASS_VIDEOCONTROL = 0x01
     private const val SUBCLASS_VIDEOSTREAMING = 0x02
 
+    private const val VC_HEADER = 0x01
     private const val VS_FORMAT_MJPEG = 0x06
     private const val VS_FRAME_MJPEG = 0x07
 
@@ -41,7 +42,8 @@ object UvcDescriptorParser {
         val controlInterfaceNumber: Int,
         val streamingInterfaceNumber: Int,
         val mjpegFrames: List<UvcFrameOption>,
-        val streamingAlts: List<UvcStreamingAlt>
+        val streamingAlts: List<UvcStreamingAlt>,
+        val bcdUvc: Int = 0x0110
     ) {
         fun pickBestDocumentFrame(): UvcFrameOption? {
             if (mjpegFrames.isEmpty()) return null
@@ -55,6 +57,24 @@ object UvcDescriptorParser {
                 .filter { it.width in 1280..2592 && it.height in 720..2048 }
                 .maxByOrNull { it.pixels }
             return ideal ?: mjpegFrames.maxByOrNull { it.pixels }
+        }
+
+        /**
+         * Picks the best full-sensor 4:3 resolution (avoids 16:9 sensor horizontal/vertical FOV cropping
+         * that clips A4 left/right margins), falling back to pickBestDocumentFrame() if none available.
+         */
+        fun pickBestFullFovDocumentFrame(): UvcFrameOption? {
+            if (mjpegFrames.isEmpty()) return null
+            val fourByThree = mjpegFrames.filter { frame ->
+                val ratio = frame.width.toFloat() / frame.height.toFloat()
+                ratio in 1.25f..1.42f
+            }
+            val balanced43 = fourByThree
+                .filter { it.width in 1600..2592 }
+                .maxByOrNull { it.pixels }
+            if (balanced43 != null) return balanced43
+            val any43 = fourByThree.maxByOrNull { it.pixels }
+            return any43 ?: pickBestDocumentFrame()
         }
 
         fun pickAltForPayload(maxPayloadTransferSize: Int): UvcStreamingAlt? {
@@ -75,6 +95,7 @@ object UvcDescriptorParser {
 
         var controlIntf = -1
         var streamingIntf = -1
+        var bcdUvc = 0x0110
         var currentIntfClass = -1
         var currentIntfSubClass = -1
         var currentIntfNum = -1
@@ -110,6 +131,16 @@ object UvcDescriptorParser {
 
                 DESC_CS_INTERFACE -> {
                     if (currentIntfClass == USB_CLASS_VIDEO &&
+                        currentIntfSubClass == SUBCLASS_VIDEOCONTROL &&
+                        currentIntfNum == controlIntf &&
+                        length >= 5
+                    ) {
+                        val subType = rawDescriptors[offset + 2].toInt() and 0xFF
+                        if (subType == VC_HEADER) {
+                            val parsedBcd = le16(rawDescriptors, offset + 3)
+                            if (parsedBcd > 0) bcdUvc = parsedBcd
+                        }
+                    } else if (currentIntfClass == USB_CLASS_VIDEO &&
                         currentIntfSubClass == SUBCLASS_VIDEOSTREAMING &&
                         currentIntfNum == streamingIntf &&
                         length >= 4
@@ -139,8 +170,10 @@ object UvcDescriptorParser {
                                 }
                             }
                             else -> {
-                                // Leaving MJPEG format if another VS_FORMAT_* (e.g. uncompressed 0x04) starts
-                                if (subType == 0x04 || subType == 0x10) {
+                                // Leaving MJPEG format if another VS_FORMAT_* starts
+                                if (subType == 0x04 || subType == 0x0A || subType == 0x0C ||
+                                    subType == 0x10 || subType == 0x13 || subType == 0x16
+                                ) {
                                     activeMjpegFormatIdx = -1
                                 }
                             }
@@ -186,7 +219,8 @@ object UvcDescriptorParser {
             controlInterfaceNumber = if (controlIntf >= 0) controlIntf else 0,
             streamingInterfaceNumber = streamingIntf,
             mjpegFrames = mjpegFrames.distinctBy { it.width to it.height }.sortedByDescending { it.pixels },
-            streamingAlts = streamingAlts
+            streamingAlts = streamingAlts,
+            bcdUvc = bcdUvc
         )
     }
 

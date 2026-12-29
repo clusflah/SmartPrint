@@ -65,6 +65,7 @@ data class PrintUiState(
     val isDocCameraOpen: Boolean = false,
     val docCameraPreviewBitmap: Bitmap? = null,
     val docCameraActiveFrame: UvcDescriptorParser.UvcFrameOption? = null,
+    val docCameraActualSize: Pair<Int, Int>? = null,
     val docCameraRotationDeg: Int = 0,
     val docCameraError: String? = null,
     val docCameraHealthWarning: String? = null,
@@ -508,6 +509,17 @@ class SmartPrintViewModel(application: Application) : AndroidViewModel(applicati
         if (!savedRes.isNullOrBlank()) {
             supportedResolutions.firstOrNull { "${it.width}x${it.height}" == savedRes }?.let { return it }
         }
+        // Prefer full-sensor 4:3 resolutions (avoids 16:9 FOV crop clipping A4 left/right margins)
+        val fourByThree = supportedResolutions.filter { f ->
+            val ratio = f.width.toFloat() / f.height.toFloat()
+            ratio in 1.25f..1.42f
+        }
+        val balanced43 = fourByThree
+            .filter { it.width in 1600..2592 }
+            .maxByOrNull { it.pixels }
+        if (balanced43 != null) return balanced43
+        fourByThree.maxByOrNull { it.pixels }?.let { return it }
+
         return supportedResolutions
             .filter { it.width in 1280..1920 && it.height in 720..1080 }
             .maxByOrNull { it.pixels }
@@ -555,6 +567,7 @@ class SmartPrintViewModel(application: Application) : AndroidViewModel(applicati
             it.copy(
                 isDocCameraOpen = true,
                 docCameraActiveFrame = chosenFrame,
+                docCameraActualSize = null,
                 docCameraRotationDeg = initialRotation,
                 docCameraError = null,
                 docCameraHealthWarning = null,
@@ -587,6 +600,7 @@ class SmartPrintViewModel(application: Application) : AndroidViewModel(applicati
                 _uiState.update { st ->
                     st.copy(
                         docCameraPreviewBitmap = decoded,
+                        docCameraActualSize = decoded.width to decoded.height,
                         docCameraError = null,
                         docCameraFps = fpsOut
                     )
@@ -686,6 +700,7 @@ class SmartPrintViewModel(application: Application) : AndroidViewModel(applicati
             it.copy(
                 isDocCameraOpen = false,
                 docCameraPreviewBitmap = null,
+                docCameraActualSize = null,
                 docCameraError = null,
                 docCameraHealthWarning = null,
                 docCameraDiagnostics = null,

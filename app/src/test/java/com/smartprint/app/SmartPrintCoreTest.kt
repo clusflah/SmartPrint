@@ -1035,4 +1035,212 @@ class SmartPrintCoreTest {
             assertEquals(y1.toFloat() / h, q.bottomRight.y, 0.08f)
         }
     }
+
+    @Test
+    fun `UvcDescriptorParser parses bcdUVC from VC_HEADER and picks full-FOV 4_3 frame`() {
+        val raw = ByteArrayOutputStream().apply {
+            // VC Interface (intf 0, alt 0, class 0x0E, subclass 0x01)
+            write(byteArrayOf(9, 0x04, 0, 0, 0, 0x0E, 0x01, 0, 0))
+            // CS_INTERFACE VC_HEADER (bcdUVC = 0x0150 = UVC 1.5)
+            write(byteArrayOf(13, 0x24, 0x01, 0x50, 0x01, 0x20, 0x00, 0, 0, 0, 0, 1, 1))
+            // VS Interface (intf 1, alt 0, class 0x0E, subclass 0x02)
+            write(byteArrayOf(9, 0x04, 1, 0, 1, 0x0E, 0x02, 0, 0))
+            // CS_INTERFACE VS_FORMAT_MJPEG (formatIndex = 1)
+            write(byteArrayOf(11, 0x24, 0x06, 1, 2, 1, 1, 0, 0, 0, 0))
+            // Frame 1: 1920x1080 (16:9)
+            write(
+                byteArrayOf(
+                    26, 0x24, 0x07, 1, 0,
+                    0x80.toByte(), 0x07, 0x38, 0x04,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0x15, 0x16, 0x05, 0x00, 0
+                )
+            )
+            // Frame 2: 2592x1944 (4:3)
+            write(
+                byteArrayOf(
+                    26, 0x24, 0x07, 2, 0,
+                    0x20, 0x0A, 0x98.toByte(), 0x07,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0x2A, 0x2C, 0x0A, 0x00, 0
+                )
+            )
+            // Bulk IN endpoint 0x81
+            write(byteArrayOf(7, 0x05, 0x81.toByte(), 0x02, 0x00, 0x02, 0x00))
+        }.toByteArray()
+
+        val cfg = UvcDescriptorParser.parse(raw)
+        assertNotNull(cfg)
+        assertEquals(0x0150, cfg!!.bcdUvc)
+        val fullFov = cfg.pickBestFullFovDocumentFrame()
+        assertNotNull(fullFov)
+        assertEquals(2592, fullFov!!.width)
+        assertEquals(1944, fullFov.height)
+    }
+
+    @Test
+    fun `UvcCameraEngine negotiateProbeCommitPure switches to 3264x2448 when 26-byte probe is rejected`() {
+        val targetFrame = UvcDescriptorParser.UvcFrameOption(
+            formatIndex = 1,
+            frameIndex = 5,
+            width = 3264,
+            height = 2448,
+            defaultFrameInterval = 666666
+        )
+        var currentFmt = 1
+        var currentFrm = 1 // default 1920x1080
+        var committedFrm = -1
+        var committedLen = -1
+
+        val res = UvcCameraEngine.negotiateProbeCommitPure(
+            streamingIntf = 1,
+            bcdUvc = 0x0100, // Even if descriptor claimed 1.0, camera actually enforces 34-byte UVC 1.1!
+            frame = targetFrame
+        ) { reqType, req, value, _, buf, len, _ ->
+            when {
+                reqType == 0xA1 && req == 0x85 -> -1 // GET_LEN unsupported
+                reqType == 0x21 && req == 0x01 && value == 0x0100 -> {
+                    if (len != 34) -1
+                    else {
+                        currentFmt = buf[2].toInt() and 0xFF
+                        currentFrm = buf[3].toInt() and 0xFF
+                        len
+                    }
+                }
+                reqType == 0xA1 && req == 0x81 && value == 0x0100 -> {
+                    buf[2] = currentFmt.toByte()
+                    buf[3] = currentFrm.toByte()
+                    // Write maxFrame=2097152, maxPayload=3072
+                    buf[20] = 0x20
+                    buf[22] = 0x00; buf[23] = 0x0C
+                    len
+                }
+                reqType == 0x21 && req == 0x01 && value == 0x0200 -> {
+                    committedFrm = buf[3].toInt() and 0xFF
+                    committedLen = len
+                    len
+                }
+                else -> -1
+            }
+        }
+
+        assertTrue("Expected exact resolution match at 34 bytes", res.exactMatch)
+        assertEquals(34, res.probeLen)
+        assertEquals(5, res.negotiatedFrameIndex)
+        assertEquals(5, committedFrm)
+        assertEquals(34, committedLen)
+        assertEquals(3072, res.maxPayloadTransferSize)
+    }
+
+    @Test
+    fun `UvcCameraEngine negotiateProbeCommitPure recovers from silent 26-byte ignore on UVC 1_5 camera`() {
+        val targetFrame = UvcDescriptorParser.UvcFrameOption(
+            formatIndex = 1,
+            frameIndex = 6,
+            width = 3264,
+            height = 2448,
+            defaultFrameInterval = 666666
+        )
+        var currentFmt = 1
+        var currentFrm = 1 // stuck on default 1080p unless 48-byte UVC 1.5 struct is used
+        var committedFrm = -1
+
+        val res = UvcCameraEngine.negotiateProbeCommitPure(
+            streamingIntf = 1,
+            bcdUvc = 0x0110, // Descriptor claims 1.1, but firmware silently ignores <48B writes
+            frame = targetFrame
+        ) { reqType, req, value, _, buf, len, _ ->
+            when {
+                reqType == 0xA1 && req == 0x85 -> -1
+                reqType == 0x21 && req == 0x01 && value == 0x0100 -> {
+                    if (len == 48) {
+                        currentFmt = buf[2].toInt() and 0xFF
+                        currentFrm = buf[3].toInt() and 0xFF
+                    }
+                    // Silently ACK even 26/34-byte writes without applying them (classic Sonix quirk)
+                    len
+                }
+                reqType == 0xA1 && req == 0x81 && value == 0x0100 -> {
+                    buf[2] = currentFmt.toByte()
+                    buf[3] = currentFrm.toByte()
+                    buf[22] = 0x00; buf[23] = 0x40 // 16384 payload
+                    len
+                }
+                reqType == 0x21 && req == 0x01 && value == 0x0200 -> {
+                    committedFrm = buf[3].toInt() and 0xFF
+                    len
+                }
+                else -> -1
+            }
+        }
+
+        assertTrue("Expected recovery to 48-byte exact match", res.exactMatch)
+        assertEquals(48, res.probeLen)
+        assertEquals(6, res.negotiatedFrameIndex)
+        assertEquals(6, committedFrm)
+    }
+
+    @Test
+    fun `OnnxDocumentModel refineQuadAgainstInteriorPrintedLines expands certificate border back to true paper edges`() {
+        val w = 256
+        val h = 256
+        val argb = IntArray(w * h) { 0xFF14161A.toInt() } // black desk mat
+
+        // Paper occupies x=[0..248] (left flush against frame, right has 8px dark strip), y=[12..242]
+        val paperX0 = 0; val paperX1 = 248
+        val paperY0 = 12; val paperY1 = 242
+        for (y in paperY0 until paperY1) {
+            for (x in paperX0 until paperX1) {
+                argb[y * w + x] = 0xFFE6EAE6.toInt()
+            }
+        }
+        // Bold printed black certificate border box 18px inside left & right margins
+        val bx0 = 18; val bx1 = 230; val by0 = 24; val by1 = 232
+        for (y in by0..by1) {
+            for (x in bx0..bx1) {
+                if (y <= by0 + 1 || y >= by1 - 1 || x <= bx0 + 1 || x >= bx1 - 1) {
+                    argb[y * w + x] = 0xFF202020.toInt()
+                }
+            }
+        }
+
+        // Simulate ONNX snapping left & right onto the printed black border box while top/bottom are accurate
+        val overCropped = DocumentQuad(
+            topLeft = NormalizedPoint(bx0.toFloat() / w, paperY0.toFloat() / h),
+            topRight = NormalizedPoint(bx1.toFloat() / w, paperY0.toFloat() / h),
+            bottomRight = NormalizedPoint(bx1.toFloat() / w, paperY1.toFloat() / h),
+            bottomLeft = NormalizedPoint(bx0.toFloat() / w, paperY1.toFloat() / h)
+        )
+
+        val refined = OnnxDocumentModel.refineQuadAgainstInteriorPrintedLines(overCropped, argb, w, h)
+        assertTrue(refined.isConvex())
+        // Left should expand out to flush paper edge (~0.0), preserving printed border & margin
+        assertTrue("Left should expand to <= 0.02, got ${refined.topLeft.x}", refined.topLeft.x <= 0.02f)
+        // Right should expand past printed border (0.898) to true paper edge (~0.968) without grabbing dark desk
+        assertEquals(paperX1.toFloat() / w, refined.topRight.x, 0.03f)
+        // Top & bottom had black desk outside so they must remain tightly locked on the paper edge
+        assertEquals(paperY0.toFloat() / h, refined.topLeft.y, 0.02f)
+        assertEquals(paperY1.toFloat() / h, refined.bottomLeft.y, 0.02f)
+    }
+
+    @Test
+    fun `OnnxDocumentModel refineQuadAgainstInteriorPrintedLines leaves true light wooden desk edges untouched`() {
+        val w = 256
+        val h = 256
+        val argb = IntArray(w * h) { 0xFFD4C6B2.toInt() } // light beige wooden desk
+        val x0 = 36; val x1 = 220; val y0 = 32; val y1 = 224
+        for (y in y0 until y1) {
+            for (x in x0 until x1) {
+                argb[y * w + x] = 0xFFFAFAFA.toInt()
+            }
+        }
+        val exact = DocumentQuad(
+            topLeft = NormalizedPoint(x0.toFloat() / w, y0.toFloat() / h),
+            topRight = NormalizedPoint(x1.toFloat() / w, y0.toFloat() / h),
+            bottomRight = NormalizedPoint(x1.toFloat() / w, y1.toFloat() / h),
+            bottomLeft = NormalizedPoint(x0.toFloat() / w, y1.toFloat() / h)
+        )
+        val refined = OnnxDocumentModel.refineQuadAgainstInteriorPrintedLines(exact, argb, w, h)
+        assertEquals(exact, refined)
+    }
 }

@@ -99,11 +99,11 @@ class ScanDocumentExporter(private val context: Context) {
             )
         }
 
-        val src = decodeUprightScaled(page.originalFile, maxDim = 2400) ?: return@withContext page
+        val src = decodeUprightScaled(page.originalFile, maxDim = 3264) ?: return@withContext page
         var working = src
         try {
             if (effectiveQuad != null) {
-                val rectified = DocumentRectifier.rectifyBitmap(working, effectiveQuad, maxOutputDim = 2400)
+                val rectified = DocumentRectifier.rectifyBitmap(working, effectiveQuad, maxOutputDim = 3264)
                 if (rectified !== working) working.recycle()
                 working = rectified
             }

@@ -340,9 +340,24 @@ fun DocCameraScreen(
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1
                             )
+                            val targetFrame = uiState.docCameraActiveFrame
+                            val actualSize = uiState.docCameraActualSize
+                            val resMismatch = actualSize != null && targetFrame != null &&
+                                (actualSize.first != targetFrame.width || actualSize.second != targetFrame.height)
+                            val resLabel = when {
+                                actualSize != null && resMismatch ->
+                                    if (en) "${actualSize.first}×${actualSize.second} (req ${targetFrame?.label})"
+                                    else "实出 ${actualSize.first}×${actualSize.second} (请求 ${targetFrame?.label})"
+                                actualSize != null -> "${actualSize.first}×${actualSize.second}"
+                                else -> targetFrame?.label ?: "-"
+                            }
                             Text(
-                                text = "${uiState.docCameraActiveFrame?.label ?: "-"} · ${uiState.docCameraFps} FPS · ${normalizedRot}°",
-                                color = if (showDiagnostics) Color(0xFF38BDF8) else Color(0xFF94A3B8),
+                                text = "$resLabel · ${uiState.docCameraFps} FPS · ${normalizedRot}°",
+                                color = when {
+                                    resMismatch -> Color(0xFFFBBF24)
+                                    showDiagnostics -> Color(0xFF38BDF8)
+                                    else -> Color(0xFF94A3B8)
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 modifier = Modifier.clickable { showDiagnostics = !showDiagnostics }
                             )
