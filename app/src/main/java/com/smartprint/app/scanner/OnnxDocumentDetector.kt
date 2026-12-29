@@ -80,14 +80,15 @@ class OnnxDocumentModel private constructor(
     }
 
     /**
-     * Runs DocAligner LCNet100 inference directly on an ARGB_8888 pixel array.
+     * Runs a single unpadded DocAligner LCNet100 forward pass on an ARGB_8888 pixel array.
      */
-    fun detectFromArgb(
+    private fun inferRawSingle(
         argb: IntArray,
         width: Int,
         height: Int,
         heatmapThreshold: Float = DEFAULT_HEATMAP_THRESHOLD,
-        minCornerPeak: Float = DEFAULT_MIN_CORNER_PEAK
+        minCornerPeak: Float = DEFAULT_MIN_CORNER_PEAK,
+        checkFullPageGuard: Boolean = true
     ): DocumentDetectionResult {
         if (width < 16 || height < 16 || argb.size < width * height) {
             return DocumentDetectionResult(
@@ -177,7 +178,7 @@ class OnnxDocumentModel private constructor(
             minCornerPeak = minCornerPeak
         )
 
-        val rawQuad = decoded.quad
+        val quad = decoded.quad
             ?: return DocumentDetectionResult(
                 quad = null,
                 engine = DetectionEngine.NONE,
@@ -186,12 +187,7 @@ class OnnxDocumentModel private constructor(
                 detail = decoded.rejectReason ?: "Heatmap decode rejected"
             )
 
-        // Guard against snapping to printed rectangular borders (e.g. calibration certificates / tables)
-        // when identical bright paper clearly continues outside a predicted edge.
-        val quad = refineQuadAgainstInteriorPrintedLines(rawQuad, argb, width, height)
-
-        // Avoid returning a meaningless micro-crop when all 4 edges sit flush on [0, 1] without dark borders
-        if (quad.isFullPage(0.008f) && !hasVisibleOuterBorder(argb, width, height)) {
+        if (checkFullPageGuard && quad.isFullPage(0.008f) && !hasVisibleOuterBorder(argb, width, height)) {
             return DocumentDetectionResult(
                 quad = null,
                 engine = DetectionEngine.NONE,
@@ -201,14 +197,155 @@ class OnnxDocumentModel private constructor(
             )
         }
 
-        val expandedNote = if (quad != rawQuad) ", margin-guarded" else ""
         return DocumentDetectionResult(
             quad = quad,
             engine = DetectionEngine.ENGINE_ONNX,
             confidence = decoded.meanConfidence,
             inferenceMs = elapsedMs(),
-            detail = "ONNX ok (min=${"%.2f".format(decoded.minConfidence)}, mean=${"%.2f".format(decoded.meanConfidence)}$expandedNote)"
+            detail = "ONNX ok (min=${"%.2f".format(decoded.minConfidence)}, mean=${"%.2f".format(decoded.meanConfidence)})"
         )
+    }
+
+    /**
+     * Runs DocAligner inference on a virtual background-padded canvas (default 15% per side)
+     * and maps corners back into original [0..1] coordinates. Prevents near-edge paper corners
+     * from collapsing onto interior printed certificate borders.
+     */
+    fun detectPaddedFromArgb(
+        argb: IntArray,
+        width: Int,
+        height: Int,
+        padRatio: Float = DEFAULT_BORDER_PAD_RATIO,
+        bgColor: Int? = null,
+        heatmapThreshold: Float = DEFAULT_HEATMAP_THRESHOLD,
+        minCornerPeak: Float = DEFAULT_MIN_CORNER_PEAK
+    ): DocumentDetectionResult {
+        if (width < 16 || height < 16 || argb.size < width * height) {
+            return DocumentDetectionResult(null, DetectionEngine.NONE, detail = "Invalid input dimensions: ${width}x${height}")
+        }
+        val fillCol = bgColor ?: sampleDarkBorderColorArgb(argb, width, height).second
+        val (paddedArgb, padW, padH, padX, padY) = padArgbWithBorder(argb, width, height, padRatio, fillCol)
+        val raw = inferRawSingle(
+            argb = paddedArgb,
+            width = padW,
+            height = padH,
+            heatmapThreshold = heatmapThreshold,
+            minCornerPeak = minCornerPeak,
+            checkFullPageGuard = false
+        )
+        val q = raw.quad ?: return raw.copy(detail = "PADDED_${raw.detail}")
+
+        val unpadded = DocumentRectifier.orderPointsClockwise(
+            q.asList().map { pt ->
+                NormalizedPoint(
+                    ((pt.x * padW - padX) / width.toFloat()),
+                    ((pt.y * padH - padY) / height.toFloat())
+                ).clamped()
+            }
+        )
+        if (!isValidDetectedQuad(unpadded)) {
+            return DocumentDetectionResult(
+                quad = null,
+                engine = DetectionEngine.NONE,
+                confidence = raw.confidence,
+                inferenceMs = raw.inferenceMs,
+                detail = "PADDED_GEOMETRY_REJECTED"
+            )
+        }
+        if (unpadded.isFullPage(0.008f) && !hasVisibleOuterBorder(argb, width, height)) {
+            return DocumentDetectionResult(
+                quad = null,
+                engine = DetectionEngine.NONE,
+                confidence = raw.confidence,
+                inferenceMs = raw.inferenceMs,
+                detail = "FULL_FRAME_NO_BORDER"
+            )
+        }
+        return DocumentDetectionResult(
+            quad = unpadded,
+            engine = DetectionEngine.ENGINE_ONNX,
+            confidence = raw.confidence,
+            inferenceMs = raw.inferenceMs,
+            detail = "ONNX+Pad ok (mean=${"%.2f".format(raw.confidence)})"
+        )
+    }
+
+    /**
+     * Generates ONNX candidate quads (raw unpadded, margin-guarded raw, and dark-border padded)
+     * for hybrid spatial IoU arbitration.
+     */
+    fun detectCandidatesFromArgb(
+        argb: IntArray,
+        width: Int,
+        height: Int,
+        tryPadded: Boolean? = null,
+        heatmapThreshold: Float = DEFAULT_HEATMAP_THRESHOLD,
+        minCornerPeak: Float = DEFAULT_MIN_CORNER_PEAK
+    ): List<DocumentDetectionResult> {
+        val raw = inferRawSingle(argb, width, height, heatmapThreshold, minCornerPeak, checkFullPageGuard = true)
+        val out = ArrayList<DocumentDetectionResult>(3)
+        out.add(raw)
+
+        // Margin-guarded variant of raw quad (for non-skewed interior printed line snaps)
+        val rawQuad = raw.quad
+        if (rawQuad != null) {
+            val guarded = refineQuadAgainstInteriorPrintedLines(rawQuad, argb, width, height)
+            if (guarded != rawQuad && !(guarded.isFullPage(0.008f) && !hasVisibleOuterBorder(argb, width, height))) {
+                out.add(
+                    raw.copy(
+                        quad = guarded,
+                        detail = "${raw.detail.removeSuffix(")")}, margin-guarded)"
+                    )
+                )
+            }
+        }
+
+        val (hasBorder, bgCol) = sampleDarkBorderColorArgb(argb, width, height)
+        val needPad = when {
+            tryPadded != null -> tryPadded && hasBorder
+            else -> hasBorder
+        } || (raw.quad == null && hasBorder)
+
+        if (needPad) {
+            out.add(
+                detectPaddedFromArgb(
+                    argb = argb,
+                    width = width,
+                    height = height,
+                    padRatio = DEFAULT_BORDER_PAD_RATIO,
+                    bgColor = bgCol,
+                    heatmapThreshold = heatmapThreshold,
+                    minCornerPeak = minCornerPeak
+                )
+            )
+        }
+        return out
+    }
+
+    /**
+     * Runs DocAligner LCNet100 inference directly on an ARGB_8888 pixel array.
+     */
+    fun detectFromArgb(
+        argb: IntArray,
+        width: Int,
+        height: Int,
+        heatmapThreshold: Float = DEFAULT_HEATMAP_THRESHOLD,
+        minCornerPeak: Float = DEFAULT_MIN_CORNER_PEAK
+    ): DocumentDetectionResult {
+        val candidates = detectCandidatesFromArgb(argb, width, height, null, heatmapThreshold, minCornerPeak)
+        val raw = candidates[0]
+        val padded = candidates.lastOrNull { it.detail.startsWith("ONNX+Pad") && it.quad != null }
+        val guarded = candidates.firstOrNull { it.detail.contains("margin-guarded") && it.quad != null }
+
+        if (padded != null && padded.quad != null) {
+            val baseQuad = raw.quad
+            if (baseQuad == null ||
+                ((padded.quad.area() - baseQuad.area()) >= 0.08f && padded.confidence >= raw.confidence - 0.05f)
+            ) {
+                return padded
+            }
+        }
+        return guarded ?: raw
     }
 
     override fun close() {
@@ -227,6 +364,7 @@ class OnnxDocumentModel private constructor(
         const val INPUT_SIZE = 256
         const val DEFAULT_HEATMAP_THRESHOLD = 0.25f
         const val DEFAULT_MIN_CORNER_PEAK = 0.30f
+        const val DEFAULT_BORDER_PAD_RATIO = 0.15f
 
         fun defaultThreadCount(): Int {
             val cpus = Runtime.getRuntime().availableProcessors()
@@ -783,6 +921,65 @@ class OnnxDocumentModel private constructor(
             return if (isValidDetectedQuad(refined)) refined else ordered
         }
 
+        internal fun sampleDarkBorderColorArgb(argb: IntArray, w: Int, h: Int): Pair<Boolean, Int> {
+            if (w < 16 || h < 16 || argb.size < w * h) return false to 0xFF000000.toInt()
+            if (!hasVisibleOuterBorder(argb, w, h)) return false to 0xFF000000.toInt()
+
+            val pad = (min(w, h) / 20).coerceIn(1, 3)
+            val borderPixels = ArrayList<Int>(2 * pad * (w + h))
+            for (y in 0 until h) {
+                val row = y * w
+                if (y < pad || y >= h - pad) {
+                    for (x in 0 until w) borderPixels.add(argb[row + x])
+                } else {
+                    for (x in 0 until pad) borderPixels.add(argb[row + x])
+                    for (x in (w - pad) until w) borderPixels.add(argb[row + x])
+                }
+            }
+            if (borderPixels.isEmpty()) return false to 0xFF000000.toInt()
+            borderPixels.sortBy { lumaOf(it) }
+            val takeCnt = (borderPixels.size * 0.35f).roundToInt().coerceIn(1, borderPixels.size)
+            val rs = IntArray(takeCnt)
+            val gs = IntArray(takeCnt)
+            val bs = IntArray(takeCnt)
+            for (i in 0 until takeCnt) {
+                val c = borderPixels[i]
+                rs[i] = (c ushr 16) and 0xFF
+                gs[i] = (c ushr 8) and 0xFF
+                bs[i] = c and 0xFF
+            }
+            rs.sort(); gs.sort(); bs.sort()
+            val mid = takeCnt / 2
+            val medColor = (0xFF shl 24) or (rs[mid] shl 16) or (gs[mid] shl 8) or bs[mid]
+            return true to medColor
+        }
+
+        internal data class PaddedArgbBuffer(
+            val argb: IntArray,
+            val padW: Int,
+            val padH: Int,
+            val padX: Int,
+            val padY: Int
+        )
+
+        internal fun padArgbWithBorder(
+            argb: IntArray,
+            w: Int,
+            h: Int,
+            padRatio: Float,
+            fillColor: Int
+        ): PaddedArgbBuffer {
+            val padX = (w * padRatio).roundToInt().coerceAtLeast(4)
+            val padY = (h * padRatio).roundToInt().coerceAtLeast(4)
+            val padW = w + 2 * padX
+            val padH = h + 2 * padY
+            val out = IntArray(padW * padH) { fillColor }
+            for (y in 0 until h) {
+                System.arraycopy(argb, y * w, out, (y + padY) * padW + padX, w)
+            }
+            return PaddedArgbBuffer(out, padW, padH, padX, padY)
+        }
+
         private fun lumaOf(c: Int): Float {
             val r = (c ushr 16) and 0xFF
             val g = (c ushr 8) and 0xFF
@@ -829,6 +1026,11 @@ object OnnxDocumentDetector {
         }
     }
 
+    internal fun getModelOrNull(context: Context): Pair<OnnxDocumentModel?, String?> {
+        val model = getOrCreateModel(context)
+        return model to lastLoadError
+    }
+
     /**
      * Runs Tier-1 ONNX inference on an Android [Bitmap]. Safely returns NONE on load/runtime error.
      */
@@ -843,28 +1045,19 @@ object OnnxDocumentDetector {
                 detail = lastLoadError ?: "ONNX model unavailable"
             )
 
-        val scaled = if (bitmap.width == OnnxDocumentModel.INPUT_SIZE && bitmap.height == OnnxDocumentModel.INPUT_SIZE) {
-            bitmap
+        val maxDim = 384
+        val scale = min(1f, maxDim.toFloat() / max(bitmap.width, bitmap.height).toFloat())
+        val targetW = max(16, (bitmap.width * scale).roundToInt())
+        val targetH = max(16, (bitmap.height * scale).roundToInt())
+        val scaled = if (targetW < bitmap.width || targetH < bitmap.height) {
+            Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
         } else {
-            Bitmap.createScaledBitmap(
-                bitmap,
-                OnnxDocumentModel.INPUT_SIZE,
-                OnnxDocumentModel.INPUT_SIZE,
-                true
-            )
+            bitmap
         }
         return try {
-            val pixels = IntArray(OnnxDocumentModel.INPUT_SIZE * OnnxDocumentModel.INPUT_SIZE)
-            scaled.getPixels(
-                pixels,
-                0,
-                OnnxDocumentModel.INPUT_SIZE,
-                0,
-                0,
-                OnnxDocumentModel.INPUT_SIZE,
-                OnnxDocumentModel.INPUT_SIZE
-            )
-            model.detectFromArgb(pixels, OnnxDocumentModel.INPUT_SIZE, OnnxDocumentModel.INPUT_SIZE)
+            val pixels = IntArray(scaled.width * scaled.height)
+            scaled.getPixels(pixels, 0, scaled.width, 0, 0, scaled.width, scaled.height)
+            model.detectFromArgb(pixels, scaled.width, scaled.height)
         } catch (t: Throwable) {
             DocumentDetectionResult(
                 quad = null,
@@ -890,51 +1083,49 @@ object OnnxDocumentDetector {
 
 /**
  * Hybrid Cascade Document Boundary Detector:
- * - Tier 1: DocAligner LCNet100 ONNX model (high accuracy across low-contrast desks, shadows & clutter)
+ * - Tier 1: DocAligner LCNet100 ONNX model (with dark-border virtual padding for tight-framed sheets)
+ * - Cross-arbitration: Anti-leak dark-mat foreground paper mask IoU guard against interior printed frames
  * - Tier 2: Pure-Kotlin DocumentRectifier traditional CV engine (guaranteed offline fallback)
  */
 object HybridDocumentDetector {
 
     /**
      * Android entry point for camera captures, doc-camera shots, and DocumentCropScreen.
+     * Scales preserving aspect ratio to ~384px once and runs the unified JVM-testable hybrid pipeline.
      */
     fun detectDocumentQuad(context: Context, bitmap: Bitmap): DocumentDetectionResult {
-        val onnxResult = runCatching {
-            OnnxDocumentDetector.detect(context, bitmap)
-        }.getOrElse { t ->
-            DocumentDetectionResult(
-                quad = null,
-                engine = DetectionEngine.NONE,
-                detail = "ONNX exception: ${t.javaClass.simpleName}: ${t.message}"
-            )
+        if (bitmap.isRecycled || bitmap.width < 16 || bitmap.height < 16) {
+            return DocumentDetectionResult(null, DetectionEngine.NONE, detail = "Invalid bitmap")
         }
-
-        if (onnxResult.quad != null) {
-            return onnxResult
-        }
-
-        // Tier 2: Seamless fallback to pure-Kotlin CV detector
-        val cvStartNs = System.nanoTime()
-        val cvQuad = runCatching {
-            DocumentRectifier.detectDocumentQuad(bitmap)
-        }.getOrNull()
-        val cvMs = ((System.nanoTime() - cvStartNs) / 1_000_000L).coerceAtLeast(0L)
-
-        return if (cvQuad != null) {
-            DocumentDetectionResult(
-                quad = cvQuad,
-                engine = DetectionEngine.ENGINE_CV_FALLBACK,
-                confidence = 0.5f,
-                inferenceMs = cvMs,
-                detail = "CV fallback after ONNX (${onnxResult.detail})"
-            )
+        val (model, loadErr) = OnnxDocumentDetector.getModelOrNull(context)
+        val maxDim = 384
+        val scale = min(1f, maxDim.toFloat() / max(bitmap.width, bitmap.height).toFloat())
+        val targetW = max(16, (bitmap.width * scale).roundToInt())
+        val targetH = max(16, (bitmap.height * scale).roundToInt())
+        val scaled = if (targetW < bitmap.width || targetH < bitmap.height) {
+            Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
         } else {
+            bitmap
+        }
+        return try {
+            val pixels = IntArray(scaled.width * scaled.height)
+            scaled.getPixels(pixels, 0, scaled.width, 0, 0, scaled.width, scaled.height)
+            val res = detectFromArgb(model, pixels, scaled.width, scaled.height)
+            if (model == null && res.quad == null && !loadErr.isNullOrBlank()) {
+                res.copy(detail = "${res.detail} ($loadErr)")
+            } else {
+                res
+            }
+        } catch (t: Throwable) {
             DocumentDetectionResult(
                 quad = null,
                 engine = DetectionEngine.NONE,
-                inferenceMs = onnxResult.inferenceMs + cvMs,
-                detail = "Both ONNX (${onnxResult.detail}) and CV returned null"
+                detail = "Hybrid detector error: ${t.javaClass.simpleName}: ${t.message}"
             )
+        } finally {
+            if (scaled !== bitmap && !scaled.isRecycled) {
+                scaled.recycle()
+            }
         }
     }
 
@@ -947,44 +1138,102 @@ object HybridDocumentDetector {
         width: Int,
         height: Int
     ): DocumentDetectionResult {
-        val onnxResult = if (model != null) {
+        val cvStartNs = System.nanoTime()
+        val darkMat = runCatching {
+            DocumentRectifier.detectDarkMatPaperMask(argb, width, height)
+        }.getOrElse {
+            DocumentRectifier.DarkMatPaperMaskResult(null, 0f, false, false, null, 0, 0)
+        }
+        val darkMatMs = ((System.nanoTime() - cvStartNs) / 1_000_000L).coerceAtLeast(0L)
+
+        val onnxCandidates = if (model != null) {
             runCatching {
-                model.detectFromArgb(argb, width, height)
+                model.detectCandidatesFromArgb(argb, width, height, tryPadded = darkMat.hasDarkBorder)
             }.getOrElse { t ->
-                DocumentDetectionResult(
-                    quad = null,
-                    engine = DetectionEngine.NONE,
-                    detail = "ONNX exception: ${t.javaClass.simpleName}: ${t.message}"
+                listOf(
+                    DocumentDetectionResult(
+                        quad = null,
+                        engine = DetectionEngine.NONE,
+                        detail = "ONNX exception: ${t.javaClass.simpleName}: ${t.message}"
+                    )
                 )
             }
         } else {
-            DocumentDetectionResult(null, DetectionEngine.NONE, detail = "Model is null")
+            listOf(DocumentDetectionResult(null, DetectionEngine.NONE, detail = "Model is null"))
+        }
+        val validOnnx = onnxCandidates.filter { it.quad != null }
+        val onnxMsTotal = onnxCandidates.sumOf { it.inferenceMs }
+
+        // Hybrid cross-arbitration on clean dark-mat scans:
+        // Compare raw ONNX, margin-guarded ONNX, padded ONNX, and anti-leak CV by exact spatial IoU
+        // against the physical paper silhouette so interior certificate borders can never hijack corners.
+        if (darkMat.isDarkMat && darkMat.quad != null && darkMat.fgMask != null && darkMat.fitScore >= 0.94f) {
+            var bestOnnx: DocumentDetectionResult? = null
+            var bestOnnxIoU = -1f
+            for (cand in validOnnx) {
+                val q = cand.quad ?: continue
+                val iou = DocumentRectifier.quadIoUWithMask(q, darkMat.fgMask, darkMat.maskW, darkMat.maskH)
+                if (iou > bestOnnxIoU + 0.008f ||
+                    (abs(iou - bestOnnxIoU) <= 0.008f && bestOnnx != null && cand.confidence > bestOnnx.confidence)
+                ) {
+                    bestOnnx = cand
+                    bestOnnxIoU = iou
+                }
+            }
+
+            if (bestOnnx != null && bestOnnxIoU >= darkMat.fitScore - 0.018f) {
+                return bestOnnx.copy(
+                    inferenceMs = onnxMsTotal + darkMatMs,
+                    detail = "${bestOnnx.detail} [IoU=${"%.2f".format(bestOnnxIoU)}]"
+                )
+            }
+            return DocumentDetectionResult(
+                quad = darkMat.quad,
+                engine = DetectionEngine.ENGINE_CV_FALLBACK,
+                confidence = min(0.95f, darkMat.fitScore),
+                inferenceMs = onnxMsTotal + darkMatMs,
+                detail = "Hybrid CV dark-mat guard (IoU=${"%.2f".format(darkMat.fitScore)})"
+            )
         }
 
-        if (onnxResult.quad != null) {
-            return onnxResult
+        // Non-dark-mat / wood / cluttered desk: prefer ONNX (padded if clearly recovering outer sheet, else margin-guarded/raw)
+        if (validOnnx.isNotEmpty()) {
+            val raw = onnxCandidates.firstOrNull()
+            val padded = validOnnx.lastOrNull { it.detail.startsWith("ONNX+Pad") }
+            val guarded = validOnnx.firstOrNull { it.detail.contains("margin-guarded") }
+            if (padded != null && padded.quad != null) {
+                val rawQ = raw?.quad
+                if (rawQ == null ||
+                    ((padded.quad.area() - rawQ.area()) >= 0.08f && padded.confidence >= (raw.confidence - 0.05f))
+                ) {
+                    return padded.copy(inferenceMs = onnxMsTotal)
+                }
+            }
+            return (guarded ?: validOnnx.first()).copy(inferenceMs = onnxMsTotal)
         }
 
-        val cvStartNs = System.nanoTime()
-        val cvQuad = runCatching {
+        // Tier 2: Full CV fallback
+        val fallbackStartNs = System.nanoTime()
+        val cvQuad = darkMat.quad ?: runCatching {
             DocumentRectifier.detectDocumentQuadFromArgb(argb, width, height)
         }.getOrNull()
-        val cvMs = ((System.nanoTime() - cvStartNs) / 1_000_000L).coerceAtLeast(0L)
+        val cvMs = darkMatMs + ((System.nanoTime() - fallbackStartNs) / 1_000_000L).coerceAtLeast(0L)
+        val onnxErr = onnxCandidates.firstOrNull()?.detail ?: "ONNX returned null"
 
         return if (cvQuad != null) {
             DocumentDetectionResult(
                 quad = cvQuad,
                 engine = DetectionEngine.ENGINE_CV_FALLBACK,
-                confidence = 0.5f,
+                confidence = max(0.55f, min(0.92f, darkMat.fitScore)),
                 inferenceMs = cvMs,
-                detail = "CV fallback after ONNX (${onnxResult.detail})"
+                detail = "CV fallback after ONNX ($onnxErr)"
             )
         } else {
             DocumentDetectionResult(
                 quad = null,
                 engine = DetectionEngine.NONE,
-                inferenceMs = onnxResult.inferenceMs + cvMs,
-                detail = "Both ONNX (${onnxResult.detail}) and CV returned null"
+                inferenceMs = onnxMsTotal + cvMs,
+                detail = "Both ONNX ($onnxErr) and CV returned null"
             )
         }
     }

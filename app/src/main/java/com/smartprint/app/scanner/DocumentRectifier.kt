@@ -38,10 +38,246 @@ import kotlin.math.sqrt
 object DocumentRectifier {
 
     private const val WORK_MAX_DIM = 300
+    private const val MASK_MAX_DIM = 220
     private const val ANGLE_BINS = 180
 
     private val COS_LUT = DoubleArray(ANGLE_BINS) { cos(it * PI / 180.0) }
     private val SIN_LUT = DoubleArray(ANGLE_BINS) { sin(it * PI / 180.0) }
+
+    /**
+     * Result of anti-leak dark-mat border flood-fill segmentation, returning both the best
+     * outer-paper quad and its foreground mask for hybrid ONNX/CV spatial IoU arbitration.
+     */
+    data class DarkMatPaperMaskResult(
+        val quad: DocumentQuad?,
+        val fitScore: Float,
+        val isDarkMat: Boolean,
+        val hasDarkBorder: Boolean,
+        val fgMask: BooleanArray?,
+        val maskW: Int,
+        val maskH: Int
+    ) {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is DarkMatPaperMaskResult) return false
+            return quad == other.quad &&
+                fitScore == other.fitScore &&
+                isDarkMat == other.isDarkMat &&
+                hasDarkBorder == other.hasDarkBorder &&
+                (fgMask?.contentEquals(other.fgMask) ?: (other.fgMask == null)) &&
+                maskW == other.maskW &&
+                maskH == other.maskH
+        }
+
+        override fun hashCode(): Int {
+            var result = quad?.hashCode() ?: 0
+            result = 31 * result + fitScore.hashCode()
+            result = 31 * result + isDarkMat.hashCode()
+            result = 31 * result + hasDarkBorder.hashCode()
+            result = 31 * result + (fgMask?.contentHashCode() ?: 0)
+            result = 31 * result + maskW
+            result = 31 * result + maskH
+            return result
+        }
+    }
+
+    /**
+     * Pure-Kotlin spatial IoU between a convex clockwise [DocumentQuad] and a [maskW]x[maskH]
+     * foreground paper mask. Evaluates 4 half-plane inequalities per pixel (<0.5ms on 220px grid).
+     */
+    fun quadIoUWithMask(quad: DocumentQuad, fgMask: BooleanArray, maskW: Int, maskH: Int): Float {
+        if (maskW <= 0 || maskH <= 0 || fgMask.size < maskW * maskH || !quad.isConvex()) return 0f
+        val ordered = orderQuadClockwise(quad)
+        val x0 = ordered.topLeft.x * maskW; val y0 = ordered.topLeft.y * maskH
+        val x1 = ordered.topRight.x * maskW; val y1 = ordered.topRight.y * maskH
+        val x2 = ordered.bottomRight.x * maskW; val y2 = ordered.bottomRight.y * maskH
+        val x3 = ordered.bottomLeft.x * maskW; val y3 = ordered.bottomLeft.y * maskH
+
+        val dx0 = x1 - x0; val dy0 = y1 - y0
+        val dx1 = x2 - x1; val dy1 = y2 - y1
+        val dx2 = x3 - x2; val dy2 = y3 - y2
+        val dx3 = x0 - x3; val dy3 = y0 - y3
+
+        var inter = 0
+        var union = 0
+        for (y in 0 until maskH) {
+            val py = y + 0.5f
+            val row = y * maskW
+            val t0y = dx0 * (py - y0)
+            val t1y = dx1 * (py - y1)
+            val t2y = dx2 * (py - y2)
+            val t3y = dx3 * (py - y3)
+            for (x in 0 until maskW) {
+                val px = x + 0.5f
+                val inside = (t0y - dy0 * (px - x0) >= 0f) &&
+                    (t1y - dy1 * (px - x1) >= 0f) &&
+                    (t2y - dy2 * (px - x2) >= 0f) &&
+                    (t3y - dy3 * (px - x3) >= 0f)
+                val fg = fgMask[row + x]
+                if (inside && fg) {
+                    inter++
+                    union++
+                } else if (inside || fg) {
+                    union++
+                }
+            }
+        }
+        return if (union > 0) inter.toFloat() / union.toFloat() else 0f
+    }
+
+    /**
+     * Fast anti-leak dark-mat paper mask & outer-quad detector (JVM-testable).
+     * Uses red/blue-stamp-immune brightness `max(lum, 0.85 * max(R,G,B))` on dark scan mats and
+     * 3x3 morphological erosion before border BFS so interior double printed borders & edge stamps
+     * can never form a leak bridge into the document interior.
+     */
+    fun detectDarkMatPaperMask(argb: IntArray, width: Int, height: Int): DarkMatPaperMaskResult {
+        val empty = DarkMatPaperMaskResult(null, 0f, false, false, null, 0, 0)
+        if (width < 32 || height < 32 || argb.size < width * height) return empty
+
+        val (w, h, workArgb) = if (max(width, height) > MASK_MAX_DIM) {
+            downscaleArea(argb, width, height, MASK_MAX_DIM)
+        } else {
+            Triple(width, height, argb)
+        }
+        val n = w * h
+
+        val r = FloatArray(n)
+        val g = FloatArray(n)
+        val b = FloatArray(n)
+        val luma = FloatArray(n)
+        val rawPaperScore = FloatArray(n)
+        val brightScore = FloatArray(n)
+        for (i in 0 until n) {
+            val c = workArgb[i]
+            val rv = ((c ushr 16) and 0xFF).toFloat()
+            val gv = ((c ushr 8) and 0xFF).toFloat()
+            val bv = (c and 0xFF).toFloat()
+            r[i] = rv
+            g[i] = gv
+            b[i] = bv
+            val lum = 0.299f * rv + 0.587f * gv + 0.114f * bv
+            luma[i] = lum
+            val maxC = max(rv, max(gv, bv))
+            val minC = min(rv, min(gv, bv))
+            rawPaperScore[i] = lum - 0.35f * (maxC - minC)
+            brightScore[i] = max(lum, 0.85f * maxC)
+        }
+
+        val model = estimatePaperAndBorderModel(r, g, b, luma, rawPaperScore, brightScore, w, h)
+        val isDarkMat = model.isDarkMat
+        val scoreArr = if (isDarkMat) brightScore else rawPaperScore
+        val bgRef = if (isDarkMat) model.borderBrightBgScore else model.borderBgScore
+        val paperRef = if (isDarkMat) model.paperBrightP80 else model.paperScoreP80
+        val gap = paperRef - bgRef
+        if (gap < 18f) {
+            return DarkMatPaperMaskResult(null, 0f, isDarkMat, model.hasDarkBorder, null, w, h)
+        }
+
+        val ratios = if (isDarkMat) {
+            floatArrayOf(0.25f, 0.35f, 0.45f)
+        } else {
+            floatArrayOf(0.40f, 0.55f, 0.68f)
+        }
+        val minDim = min(w, h).toFloat()
+        val rawBg = BooleanArray(n)
+        val coreBg = BooleanArray(n)
+        val queue = IntArray(n)
+
+        var bestQuad: DocumentQuad? = null
+        var bestFit = 0f
+        var bestMask: BooleanArray? = null
+
+        for (ratio in ratios) {
+            val thresh = bgRef + gap * ratio
+            val maxColorDist = (gap * 1.4f).coerceIn(55f, 150f)
+
+            if (isDarkMat) {
+                for (i in 0 until n) {
+                    rawBg[i] = scoreArr[i] < thresh
+                }
+            } else {
+                val pCut = model.paperScoreP80 - 15f
+                for (i in 0 until n) {
+                    val sv = scoreArr[i]
+                    rawBg[i] = if (sv < thresh) {
+                        true
+                    } else if (sv < pCut) {
+                        val cd = abs(r[i] - model.paperR) + abs(g[i] - model.paperG) + abs(b[i] - model.paperB)
+                        cd > maxColorDist
+                    } else {
+                        false
+                    }
+                }
+            }
+
+            val erodedBg = erodeBgMask3x3(rawBg, w, h)
+            coreBg.fill(false)
+            var head = 0
+            var tail = 0
+
+            fun trySeed(idx: Int) {
+                if (erodedBg[idx] && !coreBg[idx]) {
+                    coreBg[idx] = true
+                    queue[tail++] = idx
+                }
+            }
+
+            for (x in 0 until w) {
+                trySeed(x)
+                trySeed((h - 1) * w + x)
+            }
+            for (y in 1 until h - 1) {
+                trySeed(y * w)
+                trySeed(y * w + (w - 1))
+            }
+            if (tail == 0) continue
+
+            while (head < tail) {
+                val idx = queue[head++]
+                val x = idx % w
+                val y = idx / w
+                if (x > 0) trySeed(idx - 1)
+                if (x < w - 1) trySeed(idx + 1)
+                if (y > 0) trySeed(idx - w)
+                if (y < h - 1) trySeed(idx + w)
+            }
+
+            val isBg = dilateBgConstrained3x3(coreBg, rawBg, w, h)
+            var bgCount = 0
+            for (i in 0 until n) if (isBg[i]) bgCount++
+            if (bgCount < (n * 0.005).toInt() || bgCount > (n * 0.85).toInt()) continue
+
+            val fgAll = BooleanArray(n) { !isBg[it] }
+            val comp = largestCentralComponentMaskAndHull(fgAll, w, h, maxAreaRatio = 0.995) ?: continue
+            if (comp.hull.size < 4) continue
+            val quadPx = simplifyConvexHullToQuad(comp.hull) ?: continue
+            val q = orderPointsClockwise(
+                quadPx.map { NormalizedPoint(it.first.toFloat() / w, it.second.toFloat() / h) }
+            )
+            if (!isGeometricallyValidQuad(q, w, h, minDim)) continue
+
+            val fit = quadIoUWithMask(q, comp.mask, w, h)
+            if (fit > bestFit) {
+                bestFit = fit
+                bestQuad = q
+                bestMask = comp.mask
+            }
+        }
+
+        if (bestQuad != null && bestQuad.isFullPage(0.008f) && !model.hasDarkBorder) {
+            return DarkMatPaperMaskResult(null, 0f, isDarkMat, model.hasDarkBorder, null, w, h)
+        }
+        return DarkMatPaperMaskResult(
+            quad = bestQuad,
+            fitScore = bestFit,
+            isDarkMat = isDarkMat,
+            hasDarkBorder = model.hasDarkBorder,
+            fgMask = bestMask,
+            maskW = w,
+            maskH = h
+        )
+    }
 
     /**
      * Detects the most likely document quadrilateral on an Android [Bitmap].
@@ -87,6 +323,7 @@ object DocumentRectifier {
         val b = FloatArray(n)
         val luma = FloatArray(n)
         val rawPaperScore = FloatArray(n)
+        val brightScore = FloatArray(n)
         for (i in 0 until n) {
             val c = workArgb[i]
             val rv = ((c ushr 16) and 0xFF).toFloat()
@@ -97,12 +334,15 @@ object DocumentRectifier {
             b[i] = bv
             val lum = 0.299f * rv + 0.587f * gv + 0.114f * bv
             luma[i] = lum
-            val chroma = max(rv, max(gv, bv)) - min(rv, min(gv, bv))
+            val maxC = max(rv, max(gv, bv))
+            val minC = min(rv, min(gv, bv))
+            val chroma = maxC - minC
             rawPaperScore[i] = lum - 0.35f * chroma
+            brightScore[i] = max(lum, 0.85f * maxC)
         }
 
         // Model center paper appearance (robust to dark text & red header rules) and outer border background
-        val model = estimatePaperAndBorderModel(r, g, b, luma, rawPaperScore, w, h)
+        val model = estimatePaperAndBorderModel(r, g, b, luma, rawPaperScore, brightScore, w, h)
 
         // Stronger separable morphological closing to wipe out thick title strokes, red header rules & dense text
         val closeRadius = (min(w, h) * 0.03f).roundToInt().coerceIn(4, 9)
@@ -153,7 +393,7 @@ object DocumentRectifier {
         val candidates = ArrayList<ScoredCandidate>(256)
 
         // Strategy 0 (Primary): Border-Seeded Background Flood-Fill -> Complement Hull -> 4-corner quad
-        val floodQuads = detectCandidatesViaBorderFloodFill(r, g, b, rawPaperScore, model, w, h)
+        val floodQuads = detectCandidatesViaBorderFloodFill(r, g, b, rawPaperScore, brightScore, model, w, h)
         for (quad in floodQuads) {
             val score = scoreCandidateQuad(
                 quad = quad,
@@ -543,11 +783,20 @@ object DocumentRectifier {
 
     private data class PaperAppearanceModel(
         val paperScoreP80: Float,
+        val paperBrightP80: Float,
         val paperR: Float,
         val paperG: Float,
         val paperB: Float,
         val borderBgScore: Float,
-        val hasDarkBorder: Boolean
+        val borderBrightBgScore: Float,
+        val hasDarkBorder: Boolean,
+        val isDarkMat: Boolean
+    )
+
+    private data class ComponentMaskAndHull(
+        val mask: BooleanArray,
+        val hull: List<Pair<Int, Int>>,
+        val count: Int
     )
 
     private data class HoughLine(
@@ -577,6 +826,7 @@ object DocumentRectifier {
         b: FloatArray,
         luma: FloatArray,
         rawPaperScore: FloatArray,
+        brightScore: FloatArray,
         w: Int,
         h: Int
     ): PaperAppearanceModel {
@@ -586,17 +836,20 @@ object DocumentRectifier {
         val y0 = (h * 0.20f).roundToInt()
         val y1 = (h * 0.80f).roundToInt()
         val hist = IntArray(256)
+        val brightHist = IntArray(256)
         var centerCount = 0
         for (y in y0 until y1) {
             val row = y * w
             for (x in x0 until x1) {
-                val bin = rawPaperScore[row + x].roundToInt().coerceIn(0, 255)
-                hist[bin]++
+                val idx = row + x
+                hist[rawPaperScore[idx].roundToInt().coerceIn(0, 255)]++
+                brightHist[brightScore[idx].roundToInt().coerceIn(0, 255)]++
                 centerCount++
             }
         }
         val p80 = percentileFromHist(hist, centerCount, 0.80f).toFloat()
         val p70 = percentileFromHist(hist, centerCount, 0.70f).toFloat()
+        val brightP80 = percentileFromHist(brightHist, centerCount, 0.80f).toFloat()
 
         var sumR = 0.0
         var sumG = 0.0
@@ -620,6 +873,7 @@ object DocumentRectifier {
 
         // Sample outer 2px border ring to model background desk/mat
         val borderHist = IntArray(256)
+        val borderBrightHist = IntArray(256)
         var borderCnt = 0
         var darkBorderCnt = 0
         val darkThresh = (p80 - 30f).coerceAtLeast(40f)
@@ -628,30 +882,100 @@ object DocumentRectifier {
             val isTopBot = (y <= 1 || y >= h - 2)
             if (isTopBot) {
                 for (x in 0 until w) {
-                    val ps = rawPaperScore[row + x]
+                    val idx = row + x
+                    val ps = rawPaperScore[idx]
                     borderHist[ps.roundToInt().coerceIn(0, 255)]++
+                    borderBrightHist[brightScore[idx].roundToInt().coerceIn(0, 255)]++
                     borderCnt++
                     if (ps < darkThresh) darkBorderCnt++
                 }
             } else {
                 for (x in intArrayOf(0, 1, w - 2, w - 1)) {
-                    val ps = rawPaperScore[row + x]
+                    val idx = row + x
+                    val ps = rawPaperScore[idx]
                     borderHist[ps.roundToInt().coerceIn(0, 255)]++
+                    borderBrightHist[brightScore[idx].roundToInt().coerceIn(0, 255)]++
                     borderCnt++
                     if (ps < darkThresh) darkBorderCnt++
                 }
             }
         }
         val bgP25 = percentileFromHist(borderHist, borderCnt, 0.25f).toFloat()
+        val bgBrightP25 = percentileFromHist(borderBrightHist, borderCnt, 0.25f).toFloat()
         val hasDarkBorder = borderCnt > 0 && (darkBorderCnt.toFloat() / borderCnt) >= 0.08f
+        val isDarkMat = hasDarkBorder && bgBrightP25 < 65f && (brightP80 - bgBrightP25) >= 80f
         return PaperAppearanceModel(
             paperScoreP80 = p80,
+            paperBrightP80 = brightP80,
             paperR = paperR,
             paperG = paperG,
             paperB = paperB,
             borderBgScore = bgP25,
-            hasDarkBorder = hasDarkBorder
+            borderBrightBgScore = bgBrightP25,
+            hasDarkBorder = hasDarkBorder,
+            isDarkMat = isDarkMat
         )
+    }
+
+    private fun erodeBgMask3x3(rawBg: BooleanArray, w: Int, h: Int): BooleanArray {
+        val out = BooleanArray(w * h)
+        for (y in 0 until h) {
+            val row = y * w
+            for (x in 0 until w) {
+                if (!rawBg[row + x]) continue
+                var ok = true
+                var dy = -1
+                while (dy <= 1 && ok) {
+                    val ny = y + dy
+                    if (ny in 0 until h) {
+                        val nrow = ny * w
+                        var dx = -1
+                        while (dx <= 1) {
+                            val nx = x + dx
+                            if (nx in 0 until w && !rawBg[nrow + nx]) {
+                                ok = false
+                                break
+                            }
+                            dx++
+                        }
+                    }
+                    dy++
+                }
+                if (ok) out[row + x] = true
+            }
+        }
+        return out
+    }
+
+    private fun dilateBgConstrained3x3(coreBg: BooleanArray, rawBg: BooleanArray, w: Int, h: Int): BooleanArray {
+        val out = coreBg.copyOf()
+        for (y in 0 until h) {
+            val row = y * w
+            for (x in 0 until w) {
+                val idx = row + x
+                if (out[idx] || !rawBg[idx]) continue
+                if (x == 0 || x == w - 1 || y == 0 || y == h - 1) {
+                    out[idx] = true
+                    continue
+                }
+                var found = false
+                var dy = -1
+                while (dy <= 1 && !found) {
+                    val nrow = (y + dy) * w
+                    var dx = -1
+                    while (dx <= 1) {
+                        if (coreBg[nrow + x + dx]) {
+                            found = true
+                            break
+                        }
+                        dx++
+                    }
+                    dy++
+                }
+                if (found) out[idx] = true
+            }
+        }
+        return out
     }
 
     private fun percentileFromHist(hist: IntArray, total: Int, p: Float): Int {
@@ -666,46 +990,71 @@ object DocumentRectifier {
     }
 
     /**
-     * Strategy 0 (Primary): Border-Seeded Background Flood-Fill.
-     * Seeds BFS from non-paper pixels on the 4 image borders and expands inward through background pixels.
-     * Interior text, red header rules, tables, and stamps are completely isolated by the paper margin!
+     * Strategy 0 (Primary): Anti-leak Border-Seeded Background Flood-Fill.
+     * Seeds BFS from non-paper pixels on the 4 image borders through a 3x3-eroded background mask
+     * so thin printed borders and cross-edge red/blue stamps never leak into the paper interior.
      */
     private fun detectCandidatesViaBorderFloodFill(
         r: FloatArray,
         g: FloatArray,
         b: FloatArray,
         rawPaperScore: FloatArray,
+        brightScore: FloatArray,
         model: PaperAppearanceModel,
         w: Int,
         h: Int
     ): List<DocumentQuad> {
-        val gap = model.paperScoreP80 - model.borderBgScore
+        val isDarkMat = model.isDarkMat
+        val scoreArr = if (isDarkMat) brightScore else rawPaperScore
+        val bgRef = if (isDarkMat) model.borderBrightBgScore else model.borderBgScore
+        val paperRef = if (isDarkMat) model.paperBrightP80 else model.paperScoreP80
+        val gap = paperRef - bgRef
         if (gap < 18f) return emptyList()
 
         val n = w * h
         val minDim = min(w, h).toFloat()
         val results = ArrayList<DocumentQuad>(3)
-        val ratios = floatArrayOf(0.45f, 0.58f, 0.70f)
+        val ratios = if (isDarkMat) {
+            floatArrayOf(0.25f, 0.35f, 0.45f)
+        } else {
+            floatArrayOf(0.40f, 0.55f, 0.68f)
+        }
 
+        val rawBg = BooleanArray(n)
+        val coreBg = BooleanArray(n)
         val queue = IntArray(n)
-        val isBg = BooleanArray(n)
 
         for (ratio in ratios) {
-            val thresh = model.borderBgScore + gap * ratio
+            val thresh = bgRef + gap * ratio
             val maxColorDist = (gap * 1.4f).coerceIn(55f, 150f)
-            isBg.fill(false)
+
+            if (isDarkMat) {
+                for (i in 0 until n) {
+                    rawBg[i] = scoreArr[i] < thresh
+                }
+            } else {
+                val pCut = model.paperScoreP80 - 15f
+                for (i in 0 until n) {
+                    val sv = scoreArr[i]
+                    rawBg[i] = if (sv < thresh) {
+                        true
+                    } else if (sv < pCut) {
+                        val colorDist = abs(r[i] - model.paperR) + abs(g[i] - model.paperG) + abs(b[i] - model.paperB)
+                        colorDist > maxColorDist
+                    } else {
+                        false
+                    }
+                }
+            }
+
+            val erodedBg = erodeBgMask3x3(rawBg, w, h)
+            coreBg.fill(false)
             var head = 0
             var tail = 0
 
-            fun isBackgroundPixel(idx: Int): Boolean {
-                if (rawPaperScore[idx] < thresh) return true
-                val colorDist = abs(r[idx] - model.paperR) + abs(g[idx] - model.paperG) + abs(b[idx] - model.paperB)
-                return colorDist > maxColorDist && rawPaperScore[idx] < model.paperScoreP80 - 15f
-            }
-
             fun trySeed(idx: Int) {
-                if (!isBg[idx] && isBackgroundPixel(idx)) {
-                    isBg[idx] = true
+                if (erodedBg[idx] && !coreBg[idx]) {
+                    coreBg[idx] = true
                     queue[tail++] = idx
                 }
             }
@@ -731,11 +1080,13 @@ object DocumentRectifier {
                 if (y < h - 1) trySeed(idx + w)
             }
 
-            val bgCount = tail
-            if (bgCount < (n * 0.008).toInt() || bgCount > (n * 0.85).toInt()) continue
+            val isBg = dilateBgConstrained3x3(coreBg, rawBg, w, h)
+            var bgCount = 0
+            for (i in 0 until n) if (isBg[i]) bgCount++
+            if (bgCount < (n * 0.005).toInt() || bgCount > (n * 0.85).toInt()) continue
 
             val fgMask = BooleanArray(n) { !isBg[it] }
-            val hull = largestCentralComponentHull(fgMask, w, h, maxAreaRatio = 0.992) ?: continue
+            val hull = largestCentralComponentHull(fgMask, w, h, maxAreaRatio = 0.995) ?: continue
             if (hull.size < 4) continue
             val quadPx = simplifyConvexHullToQuad(hull) ?: continue
             val q = orderPointsClockwise(
@@ -1237,12 +1588,12 @@ object DocumentRectifier {
         return bestT
     }
 
-    private fun largestCentralComponentHull(
+    private fun largestCentralComponentMaskAndHull(
         mask: BooleanArray,
         w: Int,
         h: Int,
         maxAreaRatio: Double = 0.992
-    ): List<Pair<Int, Int>>? {
+    ): ComponentMaskAndHull? {
         val n = w * h
         val visited = BooleanArray(n)
         val queue = IntArray(n)
@@ -1250,6 +1601,8 @@ object DocumentRectifier {
         val maxArea = (n * maxAreaRatio).toInt()
 
         var bestBoundary: List<Pair<Int, Int>>? = null
+        var bestPixels: IntArray? = null
+        var bestCount = 0
         var bestScore = -1.0
 
         for (startY in 0 until h) {
@@ -1315,12 +1668,26 @@ object DocumentRectifier {
                     if (score > bestScore) {
                         bestScore = score
                         bestBoundary = boundary
+                        bestCount = count
+                        bestPixels = queue.copyOfRange(0, tail)
                     }
                 }
             }
         }
         val pts = bestBoundary ?: return null
-        return convexHull(pts)
+        val pix = bestPixels ?: return null
+        val compMask = BooleanArray(n)
+        for (idx in pix) compMask[idx] = true
+        return ComponentMaskAndHull(compMask, convexHull(pts), bestCount)
+    }
+
+    private fun largestCentralComponentHull(
+        mask: BooleanArray,
+        w: Int,
+        h: Int,
+        maxAreaRatio: Double = 0.992
+    ): List<Pair<Int, Int>>? {
+        return largestCentralComponentMaskAndHull(mask, w, h, maxAreaRatio)?.hull
     }
 
     private fun convexHull(points: List<Pair<Int, Int>>): List<Pair<Int, Int>> {

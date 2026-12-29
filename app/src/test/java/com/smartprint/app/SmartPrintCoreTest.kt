@@ -23,7 +23,9 @@ import com.smartprint.app.scanner.DetectionEngine
 import com.smartprint.app.scanner.HybridDocumentDetector
 import com.smartprint.app.scanner.OnnxDocumentModel
 import java.io.File
+import kotlin.math.abs
 import kotlin.math.exp
+import kotlin.math.hypot
 import com.smartprint.app.scanner.EsclScannerClient
 import com.smartprint.app.scanner.UvcBulkFrameAssembler
 import com.smartprint.app.scanner.UvcCameraEngine
@@ -1242,5 +1244,131 @@ class SmartPrintCoreTest {
         )
         val refined = OnnxDocumentModel.refineQuadAgainstInteriorPrintedLines(exact, argb, w, h)
         assertEquals(exact, refined)
+    }
+
+    private fun buildCalibrationCertificateOnDarkMat(
+        w: Int = 300,
+        h: Int = 400
+    ): Pair<IntArray, DocumentQuad> {
+        val argb = IntArray(w * h) { 0xFF0A0A0D.toInt() }
+        val tl = NormalizedPoint(0.045f, 0.005f)
+        val tr = NormalizedPoint(0.965f, 0.040f)
+        val br = NormalizedPoint(0.950f, 0.990f)
+        val bl = NormalizedPoint(0.060f, 0.992f)
+        val gt = DocumentQuad(tl, tr, br, bl)
+
+        val pts = listOf(tl.x * w to tl.y * h, tr.x * w to tr.y * h, br.x * w to br.y * h, bl.x * w to bl.y * h)
+        fun inPaper(px: Float, py: Float): Boolean {
+            var pos = 0; var neg = 0
+            for (i in 0 until 4) {
+                val a = pts[i]; val b = pts[(i + 1) % 4]
+                val cross = (b.first - a.first) * (py - a.second) - (b.second - a.second) * (px - a.first)
+                if (cross >= 0f) pos++ else neg++
+            }
+            return pos == 4 || neg == 4
+        }
+
+        val bx0 = (w * 0.13f).toInt(); val bx1 = (w * 0.88f).toInt()
+        val by0 = (h * 0.11f).toInt(); val by1 = (h * 0.90f).toInt()
+        val sx0 = (w * 0.04f).toInt(); val sx1 = (w * 0.22f).toInt()
+        val sy0 = (h * 0.34f).toInt(); val sy1 = (h * 0.48f).toInt()
+        val rcx = w * 0.94f; val rcy = h * 0.64f; val rr = w * 0.085f
+
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                if (inPaper(x + 0.5f, y + 0.5f)) {
+                    var col = 0xFFD2D4D8.toInt()
+                    // Left edge shadow bridging outer edge into inner border
+                    if (x in sx0..sx1 && y in sy0..sy1) {
+                        col = 0xFF54565A.toInt()
+                    }
+                    // Double black printed certificate frame
+                    val onOuterFrame = (x in bx0..bx1 && (y in by0..(by0 + 2) || y in (by1 - 2)..by1)) ||
+                        (y in by0..by1 && (x in bx0..(bx0 + 2) || x in (bx1 - 2)..bx1))
+                    val onInnerFrame = (x in (bx0 + 4)..(bx1 - 4) && (y == by0 + 4 || y == by1 - 4)) ||
+                        (y in (by0 + 4)..(by1 - 4) && (x == bx0 + 4 || x == bx1 - 4))
+                    if (onOuterFrame || onInnerFrame) {
+                        col = 0xFF18181C.toInt()
+                    }
+                    // Printed text bars
+                    if (x in (bx0 + 18)..(bx1 - 18) && y in (by0 + 26)..(by1 - 26) && (y % 22 in 0..2)) {
+                        col = 0xFF28282C.toInt()
+                    }
+                    // Cross-edge red calibration stamp (骑缝章) bridging right dark mat into inner black border
+                    val dist = hypot((x - rcx).toDouble(), (y - rcy).toDouble()).toFloat()
+                    if (abs(dist - rr) <= 3.5f || abs(dist - (rr - 6f)) <= 1.8f) {
+                        col = 0xFFAF1C20.toInt()
+                    }
+                    argb[y * w + x] = col
+                }
+            }
+        }
+        return argb to gt
+    }
+
+    private fun rotateArgbCw90(src: IntArray, w: Int, h: Int): Triple<IntArray, Int, Int> {
+        val dst = IntArray(w * h)
+        for (y in 0 until h) {
+            val row = y * w
+            val nx = h - 1 - y
+            for (x in 0 until w) {
+                dst[x * h + nx] = src[row + x]
+            }
+        }
+        return Triple(dst, h, w)
+    }
+
+    @Test
+    fun `DocumentRectifier detectDarkMatPaperMask resists left shadow and cross-edge red stamp leak`() {
+        val (argb, gt) = buildCalibrationCertificateOnDarkMat()
+        val res = DocumentRectifier.detectDarkMatPaperMask(argb, 300, 400)
+        assertTrue("Should classify pitch-black scan mat as dark mat", res.isDarkMat)
+        assertNotNull("Anti-leak CV must detect outer paper quad", res.quad)
+        assertNotNull(res.fgMask)
+        assertTrue("Fit score should be >= 0.94, got ${res.fitScore}", res.fitScore >= 0.94f)
+        val iou = DocumentRectifier.quadIoUWithMask(gt, res.fgMask!!, res.maskW, res.maskH)
+        assertTrue("Detected mask must cover true outer paper, got IoU=$iou", iou >= 0.94f)
+        val q = res.quad!!
+        assertEquals(gt.topLeft.x, q.topLeft.x, 0.04f)
+        assertEquals(gt.topLeft.y, q.topLeft.y, 0.04f)
+        assertEquals(gt.topRight.x, q.topRight.x, 0.04f)
+        assertEquals(gt.bottomRight.x, q.bottomRight.x, 0.04f)
+        assertEquals(gt.bottomRight.y, q.bottomRight.y, 0.04f)
+        assertEquals(gt.bottomLeft.x, q.bottomLeft.x, 0.04f)
+        assertEquals(gt.bottomLeft.y, q.bottomLeft.y, 0.04f)
+    }
+
+    @Test
+    fun `Real ONNX Hybrid pipeline locks outer paper corners on tight certificate across all 4 rotations`() {
+        val modelFile = resolveOnnxModelFile()
+        val (baseArgb, baseGt) = buildCalibrationCertificateOnDarkMat()
+
+        var curArgb = baseArgb
+        var curW = 300
+        var curH = 400
+        var curGt = baseGt
+
+        OnnxDocumentModel.fromFile(modelFile).use { model ->
+            for (deg in listOf(0, 90, 180, 270)) {
+                val res = HybridDocumentDetector.detectFromArgb(model, curArgb, curW, curH)
+                assertNotNull("rot=$deg returned null (${res.detail})", res.quad)
+                val q = res.quad!!
+                assertTrue("rot=$deg quad must be convex", q.isConvex())
+                val mask = DocumentRectifier.detectDarkMatPaperMask(curArgb, curW, curH)
+                assertNotNull(mask.fgMask)
+                val iou = DocumentRectifier.quadIoUWithMask(q, mask.fgMask!!, mask.maskW, mask.maskH)
+                assertTrue(
+                    "rot=$deg drifted onto interior border (${res.engine}: ${res.detail}), IoU=$iou, quad=$q, gt=$curGt",
+                    iou >= 0.93f
+                )
+                assertEquals("rot=$deg area mismatch (${res.detail})", curGt.area(), q.area(), 0.07f)
+
+                val (nextArgb, nextW, nextH) = rotateArgbCw90(curArgb, curW, curH)
+                curArgb = nextArgb
+                curW = nextW
+                curH = nextH
+                curGt = DocumentRectifier.rotateQuad(curGt, 90)
+            }
+        }
     }
 }
