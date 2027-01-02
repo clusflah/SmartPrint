@@ -110,7 +110,13 @@ class MainActivity : ComponentActivity() {
                         openDocOrImageLauncher.launch(
                             arrayOf(
                                 "application/pdf",
+                                "application/msword",
+                                "application/vnd.ms-word",
                                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                                "application/wps-office.doc",
+                                "application/wps-office.docx",
+                                "application/rtf",
+                                "text/rtf",
                                 "image/*",
                                 "text/plain",
                                 "text/markdown",

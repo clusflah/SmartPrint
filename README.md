@@ -8,7 +8,7 @@
   - Wi-Fi 自动发现（mDNS/IPP/IPPS/RAW 9100）与手动 IP 探测
   - USB OTG 直连打印（IPP-over-USB / PCL 5e Raster）
   - 智能驱动匹配引擎：原生 PDF、PCLm、PWG Raster、URF、PCL 5e
-  - 支持 PDF、Word (`.docx`)、图片、纯文本及微信/WPS「用其他应用打开」与 Android 系统打印服务
+  - 支持 PDF、Word (`.doc` / `.docx`)、图片、纯文本及微信/QQ/WPS「用其他应用打开」与 Android 系统打印服务
   - 支持双面打印、黑白/彩色切换、页码范围、份数、打印测试页
 
 - **拍照 / 高拍仪 / 一体机文档扫描**

@@ -45,14 +45,19 @@
                 android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"
                 android:resource="@xml/usb_device_filter" />
 
-            <!-- Receive shared documents & images from WeChat / WPS / Files / Gallery -->
+            <!-- Receive shared documents & images from WeChat / QQ / WPS / Files / Gallery -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="application/pdf" />
                 <data android:mimeType="image/*" />
                 <data android:mimeType="text/*" />
+                <data android:mimeType="application/msword" />
+                <data android:mimeType="application/vnd.ms-word" />
                 <data android:mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document" />
+                <data android:mimeType="application/wps-office.doc" />
+                <data android:mimeType="application/wps-office.docx" />
+                <data android:mimeType="application/rtf" />
             </intent-filter>
 
             <intent-filter>
@@ -66,7 +71,13 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:scheme="content" />
                 <data android:mimeType="application/pdf" />
+                <data android:mimeType="application/msword" />
+                <data android:mimeType="application/vnd.ms-word" />
                 <data android:mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document" />
+                <data android:mimeType="application/wps-office.doc" />
+                <data android:mimeType="application/wps-office.docx" />
+                <data android:mimeType="application/rtf" />
+                <data android:mimeType="text/rtf" />
             </intent-filter>
         </activity>
 

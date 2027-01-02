@@ -145,6 +145,18 @@ object DocxToPdfConverter {
      */
     fun convertToPdf(input: InputStream, outputPdfFile: File): Int {
         val parsed = parseDocx(input)
+        return renderParsedToPdf(parsed, outputPdfFile, formatLabel = "DOCX")
+    }
+
+    /**
+     * Renders any ParsedDocx (from .docx, .doc, .rtf, Word XML, or MHTML/HTML)
+     * into a paginated A4 PDF file and returns the rendered page count.
+     */
+    fun renderParsedToPdf(
+        parsed: ParsedDocx,
+        outputPdfFile: File,
+        formatLabel: String = "Word"
+    ): Int {
         val hasAnyContent = parsed.blocks.any { block ->
             when (block) {
                 is DocxBlock.Paragraph -> block.elements.any {
@@ -155,7 +167,7 @@ object DocxToPdfConverter {
             }
         }
         if (!hasAnyContent) {
-            throw IOException("未能从 DOCX 文档中提取到可打印的文字或图片内容")
+            throw IOException("未能从 $formatLabel 文档中提取到可打印的文字或图片内容")
         }
 
         val pdfDoc = PdfDocument()

@@ -836,7 +836,7 @@ private fun PrintHeroContent(
 
         // Format Pill Badges matching reference screenshots
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("PDF", "DOCX", "JPG", "PNG", "TXT").forEach { tag ->
+            listOf("PDF", "DOC/DOCX", "JPG", "PNG", "TXT").forEach { tag ->
                 FormatTagPill(text = tag, selected = false, onClick = null)
             }
         }

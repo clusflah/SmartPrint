@@ -40,14 +40,14 @@ import kotlin.math.min
 
 data class LoadedDocument(
     val title: String,
-    val sourceType: String, // PDF, DOCX, TXT, IMAGE, TEST_PAGE
+    val sourceType: String, // PDF, DOC, DOCX, TXT, IMAGE, TEST_PAGE
     val pdfFile: File,
     val pageCount: Int,
     val fileSizeBytes: Long
 )
 
 /**
- * Loads, converts, previews, and renders documents (PDF, DOCX, TXT/MD, Images, Test Page)
+ * Loads, converts, previews, and renders documents (PDF, DOC, DOCX, RTF, TXT/MD, Images, Test Page)
  * into print-ready PDFs or high-DPI Bitmaps with N-up, margins, orientation, and B&W enhancement.
  */
 class DocumentProcessor(private val context: Context) {
@@ -65,21 +65,66 @@ class DocumentProcessor(private val context: Context) {
             val fileName = resolveDisplayName(uri) ?: "未命名文档"
             val mime = context.contentResolver.getType(uri)?.lowercase().orEmpty()
             val lowerName = fileName.lowercase()
+            val headerProbe = peekHeaderBytes(uri)
+            val sniffed = if (headerProbe.isNotEmpty()) DocToPdfConverter.detectFormat(headerProbe) else null
+
+            val isDocMimeOrExt = mime == "application/msword" ||
+                mime == "application/vnd.ms-word" ||
+                mime == "application/doc" ||
+                mime == "application/ms-doc" ||
+                mime.contains("wps-office.doc") && !mime.contains("docx") ||
+                mime == "application/rtf" ||
+                mime == "text/rtf" ||
+                lowerName.endsWith(".doc") ||
+                lowerName.endsWith(".rtf") ||
+                lowerName.endsWith(".wps")
+
+            val isDocxMimeOrExt = mime.contains("wordprocessingml") ||
+                mime.contains("wps-office.docx") ||
+                lowerName.endsWith(".docx")
 
             when {
-                mime == "application/pdf" || lowerName.endsWith(".pdf") ->
+                sniffed == DocToPdfConverter.DetectedDocFormat.PDF ||
+                    mime == "application/pdf" || lowerName.endsWith(".pdf") ->
                     loadPdfUri(uri, fileName)
 
-                mime.contains("wordprocessingml") || lowerName.endsWith(".docx") ->
-                    convertDocxToPdf(uri, fileName)
+                isDocxMimeOrExt -> {
+                    if (sniffed == DocToPdfConverter.DetectedDocFormat.OLE2_WORD97 ||
+                        sniffed == DocToPdfConverter.DetectedDocFormat.RTF ||
+                        sniffed == DocToPdfConverter.DetectedDocFormat.WORD2003_XML ||
+                        sniffed == DocToPdfConverter.DetectedDocFormat.MHTML ||
+                        sniffed == DocToPdfConverter.DetectedDocFormat.HTML
+                    ) {
+                        convertDocToPdf(uri, fileName, sniffed)
+                    } else {
+                        convertDocxToPdf(uri, fileName)
+                    }
+                }
+
+                isDocMimeOrExt ->
+                    convertDocToPdf(uri, fileName, sniffed)
 
                 mime.startsWith("image/") || lowerName.endsWith(".jpg") || lowerName.endsWith(".jpeg") ||
-                    lowerName.endsWith(".png") || lowerName.endsWith(".webp") ->
+                    lowerName.endsWith(".png") || lowerName.endsWith(".webp") || lowerName.endsWith(".bmp") ->
                     convertImagesToPdf(listOf(uri), fileName)
+
+                mime == "text/html" || lowerName.endsWith(".html") || lowerName.endsWith(".htm") ||
+                    lowerName.endsWith(".mht") || lowerName.endsWith(".mhtml") ->
+                    convertDocToPdf(uri, fileName, sniffed)
 
                 mime.startsWith("text/") || lowerName.endsWith(".txt") || lowerName.endsWith(".md") ||
                     lowerName.endsWith(".csv") || lowerName.endsWith(".log") || lowerName.endsWith(".json") ->
                     convertTextToPdf(uri, fileName)
+
+                sniffed == DocToPdfConverter.DetectedDocFormat.OLE2_WORD97 ||
+                    sniffed == DocToPdfConverter.DetectedDocFormat.RTF ||
+                    sniffed == DocToPdfConverter.DetectedDocFormat.WORD2003_XML ||
+                    sniffed == DocToPdfConverter.DetectedDocFormat.MHTML ||
+                    sniffed == DocToPdfConverter.DetectedDocFormat.HTML ->
+                    convertDocToPdf(uri, fileName, sniffed)
+
+                sniffed == DocToPdfConverter.DetectedDocFormat.DOCX_ZIP ->
+                    convertDocxToPdf(uri, fileName)
 
                 else -> {
                     // Attempt PDF open first, otherwise read as text
@@ -182,6 +227,49 @@ class DocumentProcessor(private val context: Context) {
             pageCount = pageCount,
             fileSizeBytes = outFile.length()
         )
+    }
+
+    /**
+     * Full-featured legacy Word (.doc) / RTF / Word 2003 XML / MHTML / HTML renderer supporting
+     * Chinese text, tables, formatting, and embedded inline/floating/DIB/WMF/EMF images.
+     */
+    private fun convertDocToPdf(
+        uri: Uri,
+        title: String,
+        detectedHint: DocToPdfConverter.DetectedDocFormat?
+    ): LoadedDocument {
+        val outFile = File(workDir, "doc_${System.currentTimeMillis()}.pdf")
+        val pageCount = context.contentResolver.openInputStream(uri)?.use { input ->
+            DocToPdfConverter.convertToPdf(input, outFile)
+        } ?: throw IOException("无法读取 Word (.doc) 文件")
+
+        val sourceLabel = when (detectedHint) {
+            DocToPdfConverter.DetectedDocFormat.DOCX_ZIP -> "Word (DOCX)"
+            DocToPdfConverter.DetectedDocFormat.RTF -> "Word (RTF)"
+            else -> "Word (DOC)"
+        }
+        return LoadedDocument(
+            title = title,
+            sourceType = sourceLabel,
+            pdfFile = outFile,
+            pageCount = pageCount,
+            fileSizeBytes = outFile.length()
+        )
+    }
+
+    private fun peekHeaderBytes(uri: Uri, maxBytes: Int = 2048): ByteArray {
+        return runCatching {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                val buf = ByteArray(maxBytes)
+                var total = 0
+                while (total < maxBytes) {
+                    val n = input.read(buf, total, maxBytes - total)
+                    if (n <= 0) break
+                    total += n
+                }
+                if (total == maxBytes) buf else buf.copyOf(total)
+            } ?: ByteArray(0)
+        }.getOrElse { ByteArray(0) }
     }
 
     fun renderPlainTextToPdf(text: String, title: String, sourceType: String): LoadedDocument {
